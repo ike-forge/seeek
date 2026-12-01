@@ -1,0 +1,115 @@
+# s3ek
+
+A terminal explorer for S3 and S3-compatible storage ("seek"): yazi's columns,
+vim's motions, lazygit's panels. Browse, preview and download. It never writes
+to S3.
+
+## Install
+
+Needs Rust 1.97 or later and a C compiler (for `aws-lc-rs`).
+
+```sh
+cargo install --path . --locked
+```
+
+Icons need a Nerd Font; without one set `glyphs = "unicode"` (or `"ascii"`).
+
+## Use
+
+```sh
+s3ek                                  # the default AWS profile
+s3ek --profile work s3://bucket/path
+s3ek --endpoint http://localhost:9000 --access-key-id ... --secret-access-key ...
+s3ek --config=./minio.toml
+```
+
+`?` lists and searches every command with its key. See
+[docs/shortcuts.md](docs/shortcuts.md).
+
+- **Download** (`w`): the object, the prefix or bucket with everything below it,
+  or the marked entries. The prompt is prefilled; `Tab` completes directories.
+  Existing files are only replaced when confirmed.
+- **Preview**: Markdown, HTML, JSON, CSV and TSV rendered, source code
+  highlighted, gzip looked into, a hex dump for the rest. `[` and `]` switch
+  between Preview, Raw and Info.
+- **Connections** (`c`): switch between AWS profiles and configured connections.
+- **Command log** (`L`): the `aws` command line equivalent of what ran.
+
+## Configuration
+
+`$XDG_CONFIG_HOME/s3ek/config.toml`, written on first run with every setting
+commented out. Lowest to highest:
+
+1. defaults
+2. the user file, or the one given by `--config` or `S3EK_CONFIG`
+3. `.s3ek.toml`, then `.s3ek.local.toml` (keep it out of git), in the nearest
+   directory up to the repository root; skipped with `--config`
+4. the selected `[connections.<name>]`
+5. `S3EK_<SETTING>` variables
+6. flags: every setting has one, `access_key_id` is `--access-key-id`
+
+Tables merge key by key. `s3ek --config-dump` prints the effective values and
+where each came from, `s3ek --config-default` the default file.
+
+```toml
+download_dir = "~/Downloads"
+
+[connections.minio]
+endpoint = "http://localhost:9000"
+access_key_id = "minioadmin"
+secret_access_key = "minioadmin"
+
+[keys]
+download = "o"
+```
+
+Without `profile`, `access_key_id` or `anonymous`, the AWS defaults apply:
+`AWS_*` variables, then `~/.aws` including SSO, assumed roles and
+`credential_process`. If several are set, the one from the highest layer wins.
+
+Project files cannot set `access_key_id`, `secret_access_key`, `session_token`,
+`config_file`, `credentials_file`, `ca_bundle`, `request_payer`, `download_dir`
+or `[keys]`.
+
+| Setting | Default | |
+|---|---|---|
+| `connection` | `""` | name of a [connections.*] entry |
+| `profile` | `""` | profile in ~/.aws/credentials or ~/.aws/config |
+| `region` | `""` | empty: AWS_REGION, then the profile, then us-east-1 |
+| `endpoint` | `""` | URL of an S3-compatible service |
+| `access_key_id` | `""` | static credentials; wins over a profile of the same layer |
+| `secret_access_key` | `""` | visible in the process list when passed as a flag |
+| `session_token` | `""` | for temporary credentials |
+| `anonymous` | `false` | send unsigned requests |
+| `path_style` | `"auto"` | auto, true or false; auto: on when an endpoint is set |
+| `bucket` | `""` | open here; needed where listing buckets is denied |
+| `prefix` | `""` | prefix to open inside the bucket |
+| `config_file` | `""` | instead of ~/.aws/config |
+| `credentials_file` | `""` | instead of ~/.aws/credentials |
+| `accelerate` | `false` | S3 Transfer Acceleration |
+| `dualstack` | `false` | IPv6 endpoints |
+| `fips` | `false` | FIPS endpoints |
+| `request_payer` | `false` | accept charges for requester-pays buckets |
+| `ca_bundle` | `""` | PEM file trusted in addition to the system roots |
+| `connect_timeout` | `10` | seconds |
+| `read_timeout` | `30` | seconds until the first response byte |
+| `max_attempts` | `3` | including the first |
+| `download_dir` | `""` | prefilled in the download prompt; empty: working directory |
+| `download_concurrency` | `4` | objects downloaded at once |
+| `preview_bytes` | `262144` | read from the start of an object for its preview |
+| `list_limit` | `10000` | entries loaded up front; scrolling to the end loads more |
+| `sort` | `"name"` | name, size or modified |
+| `reverse` | `false` | reverse the sort |
+| `wrap` | `true` | wrap long preview lines |
+| `theme` | `"seek-dark"` | a built-in or [themes.*] name; ctrl-t lists them |
+| `background` | `"theme"` | theme, terminal or #rrggbb |
+| `glyphs` | `"nerd"` | nerd, unicode or ascii; without a Nerd Font pick unicode |
+| `mouse` | `true` | capture the mouse; hold Shift to select text |
+
+With `background` other than `theme`, the contrast the themes are tested for no
+longer holds.
+
+## Not supported
+
+Uploading, deleting, object versions, SSE-C keys, and skipping TLS verification
+(use `ca_bundle`).

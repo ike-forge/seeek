@@ -1,0 +1,30 @@
+[licenses]
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+# The AWS SDK alone resolves several; none is ours to converge.
+multiple-versions = "allow"
+wildcards = "deny"
+
+[advisories]
+yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2025-0141", reason = "bincode, under syntect 5.3; reads only the bundled grammars" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

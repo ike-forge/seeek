@@ -1,0 +1,409 @@
+//! Keys in, state and frames out; no I/O.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, reason = "test helpers")]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use s3ek::app::{App, Boot, Effect, Focus, Mouse, Msg, Overlay, start};
+use s3ek::config::{Config, Sources};
+use s3ek::keys::{Action, Key, SPECS};
+use s3ek::location::Location;
+use s3ek::preview;
+use s3ek::s3::{Entry, Failure, Head, Kind, Page, Plan};
+use s3ek::theme::Depth;
+
+fn entry(kind: Kind, key: &str, size: u64) -> Entry {
+    Entry {
+        kind,
+        key: key.into(),
+        name: key.into(),
+        size,
+        modified: Some(1_767_225_600),
+        class: String::new(),
+        etag: String::new(),
+    }
+}
+
+fn boot(flags: &[(&str, &str)], size: (u16, u16), depth: Depth) -> (App, Vec<Effect>) {
+    let flags: BTreeMap<String, String> =
+        flags.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+    start(Boot {
+        config: Config::load(&Sources { flags, ..Sources::default() }).unwrap(),
+        location: Some(Location::parse("b/p/")),
+        depth,
+        size,
+        home: Some("/home/me".into()),
+        cwd: "/home/me/work".into(),
+    })
+}
+
+fn answer(app: &mut App, fx: Vec<Effect>, entries: &[Entry]) -> Vec<Effect> {
+    let mut out = vec![];
+    for e in fx {
+        match e {
+            Effect::List { epoch, at, request, .. } => {
+                let entries = if at == app.at { entries.to_vec() } else { vec![] };
+                out.extend(app.update(Msg::Listed {
+                    epoch,
+                    at,
+                    request,
+                    result: Ok(Page { entries, next: None }),
+                }));
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn entries() -> Vec<Entry> {
+    vec![
+        entry(Kind::Object, "a.md", 30),
+        entry(Kind::Object, "b.txt", 10),
+        entry(Kind::Object, "c.txt", 20),
+        entry(Kind::Prefix, "dir/", 0),
+    ]
+}
+
+fn sized(flags: &[(&str, &str)], size: (u16, u16), depth: Depth) -> App {
+    let (mut app, fx) = boot(flags, size, depth);
+    let fx = answer(&mut app, fx, &entries());
+    run(&mut app, fx);
+    app
+}
+
+/// Answers the hover and the preview the way the runtime would.
+fn run(app: &mut App, fx: Vec<Effect>) {
+    for e in fx {
+        let next = match e {
+            Effect::Hover(n) => app.update(Msg::HoverDue(n)),
+            Effect::Preview { epoch, request, entry, width, .. } => {
+                let body = "# Title\n\nfind me\n\n".repeat(30);
+                let head = Arc::new(Head {
+                    total: body.len() as u64,
+                    bytes: body.into_bytes(),
+                    content_type: String::new(),
+                    encoding: String::new(),
+                    metadata: vec![],
+                });
+                let doc = preview::build(&entry, "s3://b/k", &head, width);
+                app.update(Msg::Previewed { epoch, request, result: Ok((head, doc)) })
+            }
+            _ => continue,
+        };
+        run(app, next);
+    }
+}
+
+fn app() -> App {
+    sized(&[], (120, 30), Depth::True)
+}
+
+fn keys(app: &mut App, keys: &str) -> Vec<Effect> {
+    let mut out = vec![];
+    for c in keys.chars() {
+        let key = match c {
+            '\n' => Key::Enter,
+            '\u{1b}' => Key::Esc,
+            '\t' => Key::Tab,
+            c => Key::Char(c),
+        };
+        out = app.update(Msg::Key(key));
+        run(app, out.clone());
+    }
+    out
+}
+
+fn names(app: &App) -> Vec<&str> {
+    app.visible.iter().map(|i| app.listing().unwrap().entries[*i].name.as_str()).collect()
+}
+
+fn frame(app: &App) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(app.size.0, app.size.1)).unwrap();
+    terminal.draw(|f| s3ek::ui::draw(app, f)).unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    (0..app.size.1)
+        .map(|y| (0..app.size.0).map(|x| buffer[(x, y)].symbol().to_owned()).collect::<String>() + "\n")
+        .collect()
+}
+
+#[test]
+fn prefixes_come_first_and_sorting_keeps_the_cursor() {
+    let mut a = app();
+    assert_eq!(names(&a), ["dir/", "a.md", "b.txt", "c.txt"]);
+    keys(&mut a, "j");
+    keys(&mut a, "s");
+    assert_eq!(names(&a), ["dir/", "b.txt", "c.txt", "a.md"]);
+    assert_eq!(a.entry().unwrap().name, "a.md");
+    keys(&mut a, "S");
+    assert_eq!(names(&a), ["dir/", "a.md", "c.txt", "b.txt"]);
+}
+
+#[test]
+fn the_filter_is_live_and_letters_are_text_in_it() {
+    let mut a = app();
+    keys(&mut a, "/q");
+    assert!(!a.quit && names(&a).is_empty());
+    keys(&mut a, "\u{1b}/TXT\n");
+    assert_eq!(names(&a), ["b.txt", "c.txt"]);
+    keys(&mut a, "\u{1b}");
+    assert_eq!(names(&a).len(), 4);
+}
+
+#[test]
+fn chords_work_over_text_input_and_ctrl_c_everywhere() {
+    let mut a = app();
+    keys(&mut a, "/");
+    a.update(Msg::Key(Key::Ctrl('t')));
+    assert!(matches!(a.overlay, Some(Overlay::Themes { .. })));
+    a.update(Msg::Key(Key::Ctrl('c')));
+    assert!(a.quit);
+}
+
+#[test]
+fn the_download_prompt_prefills_the_path_and_takes_every_letter() {
+    let mut a = app();
+    keys(&mut a, "jw");
+    let Some(Overlay::Download { input, targets, .. }) = &a.overlay else { panic!() };
+    assert_eq!((input.text.as_str(), targets.len()), ("~/work/a.md", 1));
+    keys(&mut a, ".jq?");
+    let fx = keys(&mut a, "\n");
+    assert!(matches!(&fx[0], Effect::Plan { input, .. } if input == "~/work/a.md.jq?"));
+    assert!(a.log.iter().any(|l| l.1 == "aws s3 cp s3://b/a.md '/home/me/work/a.md.jq?'"), "{:?}", a.log);
+}
+
+#[test]
+fn marks_and_ranges_are_downloaded_together() {
+    let mut a = app();
+    keys(&mut a, " jvj");
+    let picked: Vec<_> = a.selection().into_iter().map(|t| t.key).collect();
+    assert_eq!(picked, ["b.txt", "c.txt", "dir/"]);
+    keys(&mut a, "w");
+    let Some(Overlay::Download { input, .. }) = &a.overlay else { panic!() };
+    assert_eq!(input.text, "~/work/");
+}
+
+#[test]
+fn a_prefix_downloads_into_a_directory_of_its_name() {
+    let mut a = sized(&[("download_dir", "/data")], (120, 30), Depth::True);
+    keys(&mut a, "w");
+    let Some(Overlay::Download { input, .. }) = &a.overlay else { panic!() };
+    assert_eq!(input.text, "/data/dir/");
+}
+
+fn planned(a: &mut App, conflicts: usize) -> Vec<Effect> {
+    let fx = keys(a, "jw\n");
+    let Effect::Plan { job, .. } = fx[0] else { panic!() };
+    let items = vec![s3ek::s3::Item { bucket: "b".into(), key: "a.md".into(), size: 30, path: "/x".into() }];
+    let plan = Plan { items, conflicts, bytes: 30, ..Plan::default() };
+    a.update(Msg::Planned { job, result: Ok(plan) })
+}
+
+#[test]
+fn existing_files_ask_and_the_default_is_no() {
+    let mut a = app();
+    assert!(planned(&mut a, 1).is_empty());
+    let fx = keys(&mut a, "\n");
+    assert!(matches!(fx[..], [Effect::Forget { .. }]) && a.jobs.is_empty());
+
+    let mut a = app();
+    planned(&mut a, 1);
+    let fx = keys(&mut a, "jj\n");
+    assert!(matches!(fx[..], [Effect::Download { overwrite: true, .. }]));
+}
+
+#[test]
+fn quitting_during_a_download_asks() {
+    let mut a = app();
+    assert!(matches!(planned(&mut a, 0)[..], [Effect::Download { .. }]));
+    keys(&mut a, "q\n");
+    assert!(!a.quit);
+    keys(&mut a, "qy");
+    assert!(a.quit);
+}
+
+#[test]
+fn a_conflict_does_not_steal_a_prompt() {
+    let mut a = app();
+    let fx = keys(&mut a, "jw\n");
+    let Effect::Plan { job, .. } = fx[0] else { panic!() };
+    keys(&mut a, "/b");
+    let item = s3ek::s3::Item { bucket: "b".into(), key: "a".into(), size: 1, path: "/x".into() };
+    a.update(Msg::Planned { job, result: Ok(Plan { items: vec![item], conflicts: 1, ..Plan::default() }) });
+    assert!(a.overlay.is_none() && a.filtering && a.jobs.is_empty());
+}
+
+#[test]
+fn going_up_lands_on_where_we_came_from_and_back_returns() {
+    let mut a = app();
+    let fx = keys(&mut a, "h");
+    let parent = vec![entry(Kind::Prefix, "a/", 0), entry(Kind::Prefix, "p/", 0)];
+    answer(&mut a, fx, &parent);
+    assert_eq!(a.at.uri(), "s3://b/");
+    a.update(Msg::Key(Key::Ctrl('o')));
+    assert_eq!(a.at.uri(), "s3://b/p/");
+    assert_eq!(a.cursor, 0);
+}
+
+#[test]
+fn the_preview_renders_searches_and_lets_go() {
+    let mut a = app();
+    keys(&mut a, "j\n");
+    assert_eq!(a.focus, Focus::Preview);
+    assert!(frame(&a).contains("# Title"));
+    keys(&mut a, "/find\n");
+    let first = a.matches.len();
+    assert!(first > 10);
+    let at = a.scroll;
+    keys(&mut a, "n");
+    assert!(a.scroll > at);
+    keys(&mut a, "\u{1b}");
+    assert!(a.matches.is_empty() && a.focus == Focus::Preview);
+    keys(&mut a, "\u{1b}");
+    assert_eq!(a.focus, Focus::Objects);
+}
+
+#[test]
+fn a_narrow_terminal_still_shows_a_preview() {
+    let mut a = sized(&[], (40, 12), Depth::True);
+    keys(&mut a, "j\n");
+    assert!(a.zoom && frame(&a).contains("# Title"));
+    keys(&mut a, "h");
+    assert!(!a.zoom && frame(&a).contains("a.md"));
+}
+
+#[test]
+fn results_of_another_connection_are_dropped() {
+    let mut a = app();
+    let at = a.at.clone();
+    let before = names(&a).len();
+    let page = Page { entries: vec![entry(Kind::Object, "ghost", 1)], next: None };
+    a.update(Msg::Listed { epoch: 99, at, request: 1, result: Ok(page) });
+    assert_eq!(names(&a).len(), before);
+}
+
+#[test]
+fn denied_bucket_listing_names_the_way_out() {
+    let (mut a, _) = boot(&[], (120, 30), Depth::True);
+    let fx = a.act(Action::Goto);
+    assert!(fx.is_empty());
+    for _ in 0..20 {
+        a.update(Msg::Key(Key::Backspace));
+    }
+    let fx = a.update(Msg::Key(Key::Enter));
+    for e in fx {
+        if let Effect::List { epoch, at, request, .. } = e {
+            let denied = Failure { code: "AccessDenied".into(), message: "AccessDenied: no".into() };
+            a.update(Msg::Listed { epoch, at, request, result: Err(denied) });
+        }
+    }
+    assert!(frame(&a).contains("ctrl-g opens one"), "{}", frame(&a));
+}
+
+#[test]
+fn the_palette_finds_actions_in_the_users_words() {
+    let a = app();
+    for (query, action) in [
+        ("download", Action::Download),
+        ("save to disk", Action::Download),
+        ("copy", Action::Yank),
+        ("profile", Action::Connections),
+        ("theme", Action::Themes),
+        ("help", Action::Palette),
+    ] {
+        assert_eq!(a.palette_rows(query).first().map(|s| s.action), Some(action), "{query}");
+    }
+    assert_eq!(a.palette_rows("").len(), SPECS.len());
+}
+
+#[test]
+fn the_theme_picker_previews_restores_and_saves() {
+    let mut a = app();
+    a.act(Action::Themes);
+    keys(&mut a, "j");
+    assert_eq!(a.theme, 1);
+    keys(&mut a, "\u{1b}");
+    assert_eq!(a.theme, 0);
+}
+
+#[test]
+fn the_mouse_selects_opens_and_runs_the_bar() {
+    let mut a = app();
+    let objects = a.areas().objects;
+    a.update(Msg::Mouse(Mouse::Click, objects.x + 3, objects.y + 3));
+    assert_eq!(a.cursor, 2);
+    a.update(Msg::Mouse(Mouse::Double, objects.x + 3, objects.y + 3));
+    assert_eq!(a.focus, Focus::Preview);
+    a.update(Msg::Mouse(Mouse::Click, objects.x + 3, objects.y + 1));
+    let x = frame(&a).lines().last().unwrap().find("download").unwrap();
+    a.update(Msg::Mouse(Mouse::Click, x as u16, a.size.1 - 1));
+    assert!(matches!(a.overlay, Some(Overlay::Download { .. })));
+    a.update(Msg::Mouse(Mouse::Click, 0, 0));
+    assert!(a.overlay.is_none());
+    let preview = a.areas().preview;
+    a.update(Msg::Mouse(Mouse::Click, preview.x + 16, preview.y));
+    let top = frame(&a).lines().nth(1).unwrap().to_owned();
+    assert!(a.tab == preview::Tab::Raw, "{top}");
+}
+
+#[test]
+fn every_overlay_draws_at_every_size() {
+    for size in [(1, 1), (3, 2), (24, 6), (40, 10), (80, 24), (200, 60)] {
+        for glyphs in ["nerd", "unicode", "ascii"] {
+            for depth in [Depth::True, Depth::Indexed, Depth::None] {
+                let mut a = sized(&[("glyphs", glyphs)], size, depth);
+                for s in SPECS.iter().filter(|s| s.action != Action::ForceQuit && s.action != Action::Quit) {
+                    let fx = a.act(s.action);
+                    run(&mut a, fx);
+                    let shown = frame(&a);
+                    assert!(glyphs != "ascii" || shown.is_ascii(), "{shown}");
+                    a.update(Msg::Key(Key::Esc));
+                    a.update(Msg::Key(Key::Esc));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_level_shows_the_same_words() {
+    let words = |level| {
+        let shown = frame(&sized(&[("glyphs", level)], (80, 24), Depth::True));
+        shown
+            .split_whitespace()
+            .filter(|w| w.len() > 2 && w.is_ascii())
+            .map(str::to_owned)
+            .filter(|w| w.chars().all(char::is_alphanumeric))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(words("nerd"), words("unicode"));
+    assert_eq!(words("nerd"), words("ascii"));
+}
+
+#[test]
+fn the_main_frame() {
+    let shown = frame(&sized(&[("glyphs", "ascii")], (80, 12), Depth::True));
+    let want = [
+        "+[1]-Objects 4-------------------------++[2]-Preview - Raw - Info--------------+",
+        "|> / dir/                    2026-01-01||loading                               |",
+        "|  - a.md               30B  2026-01-01||                                      |",
+        "|  - b.txt              10B  2026-01-01||                                      |",
+        "|  - c.txt              20B  2026-01-01||                                      |",
+    ];
+    let got: Vec<_> = shown.lines().skip(1).take(want.len()).collect();
+    assert_eq!(got, want);
+    assert!(shown.lines().last().unwrap().contains("? commands"));
+}
+
+#[test]
+fn the_log_opens_on_its_last_command_and_copies_it() {
+    let mut a = app();
+    a.act(Action::Log);
+    assert!(frame(&a).contains("$ aws s3api list-objects-v2"));
+    let Some(Overlay::Log { cursor }) = a.overlay else { panic!() };
+    let line = a.log[cursor].1.clone();
+    assert!(matches!(&keys(&mut a, "y")[..], [Effect::Yank(text)] if *text == line));
+}

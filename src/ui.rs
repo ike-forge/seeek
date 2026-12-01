@@ -1,0 +1,705 @@
+//! Draws [`App`]; decides nothing.
+
+use ratatui::Frame;
+use ratatui::layout::{Position, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::symbols::border;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, Paragraph};
+
+use crate::app::{App, CONFLICT, Focus, Listing, Overlay, Phase, Shown, Tone, overlay_offset};
+use crate::config::Choice;
+use crate::keys::Action;
+use crate::layout::{MIN_HEIGHT, MIN_WIDTH};
+use crate::location::Location;
+use crate::preview::Tab;
+use crate::s3::{Entry, Kind, Target};
+use crate::text::{Input, clean, date, size, truncate, width};
+use crate::theme::{Role, Theme};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Level {
+    Nerd,
+    Unicode,
+    Ascii,
+}
+
+#[derive(Clone, Copy)]
+enum Glyph {
+    Bucket,
+    Prefix,
+    File,
+    Text,
+    Data,
+    Image,
+    Archive,
+    Cursor,
+    Marked,
+    Ellipsis,
+    Down,
+    Dot,
+}
+
+impl Level {
+    fn of(app: &App) -> Self {
+        match app.config.get("glyphs") {
+            "unicode" => Self::Unicode,
+            "ascii" => Self::Ascii,
+            _ => Self::Nerd,
+        }
+    }
+
+    const fn glyph(self, glyph: Glyph) -> &'static str {
+        let (nerd, unicode, ascii) = match glyph {
+            Glyph::Bucket => ("\u{f1c0}", "◉", "@"),
+            Glyph::Prefix => ("\u{f07b}", "▸", "/"),
+            Glyph::File => ("\u{f15b}", "·", "-"),
+            Glyph::Text => ("\u{f0f6}", "≡", "-"),
+            Glyph::Data => ("\u{f1c9}", "#", "#"),
+            Glyph::Image => ("\u{f1c5}", "▣", "-"),
+            Glyph::Archive => ("\u{f1c6}", "▤", "-"),
+            Glyph::Cursor => ("▌", "▌", ">"),
+            Glyph::Marked => ("●", "●", "*"),
+            Glyph::Ellipsis => ("…", "…", "~"),
+            Glyph::Down => ("\u{f019}", "↓", "v"),
+            Glyph::Dot => ("·", "·", "-"),
+        };
+        match self {
+            Self::Nerd => nerd,
+            Self::Unicode => unicode,
+            Self::Ascii => ascii,
+        }
+    }
+
+    fn cut(self, text: &str, max: usize) -> String {
+        truncate(text, max, self.glyph(Glyph::Ellipsis))
+    }
+
+    fn border(self) -> border::Set<'static> {
+        match self {
+            Self::Ascii => border::Set {
+                top_left: "+",
+                top_right: "+",
+                bottom_left: "+",
+                bottom_right: "+",
+                vertical_left: "|",
+                vertical_right: "|",
+                horizontal_top: "-",
+                horizontal_bottom: "-",
+            },
+            Self::Nerd | Self::Unicode => border::ROUNDED,
+        }
+    }
+}
+
+fn icon(entry: &Entry) -> (Glyph, Role) {
+    match entry.kind {
+        Kind::Bucket => (Glyph::Bucket, Role::bucket),
+        Kind::Prefix => (Glyph::Prefix, Role::prefix),
+        Kind::Object => {
+            let ext = entry.name.rsplit_once('.').map_or("", |e| e.1).to_ascii_lowercase();
+            let glyph = match ext.as_str() {
+                "md" | "txt" | "log" | "html" | "htm" | "rst" => Glyph::Text,
+                "json" | "jsonl" | "csv" | "tsv" | "yaml" | "yml" | "toml" | "xml" | "parquet" | "avro" => {
+                    Glyph::Data
+                }
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => Glyph::Image,
+                "gz" | "zip" | "tar" | "tgz" | "zst" | "bz2" | "xz" | "7z" => Glyph::Archive,
+                _ => Glyph::File,
+            };
+            (glyph, Role::object)
+        }
+    }
+}
+
+struct Ui<'a, 'f> {
+    app: &'a App,
+    theme: Theme,
+    level: Level,
+    frame: &'a mut Frame<'f>,
+}
+
+pub fn draw(app: &App, frame: &mut Frame<'_>) {
+    let theme = app.style();
+    let area = frame.area();
+    frame.render_widget(Block::new().style(theme.base()), area);
+    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        frame.render_widget(Paragraph::new("too small; q quits"), area);
+        return;
+    }
+    let mut ui = Ui { app, theme, level: Level::of(app), frame };
+    let areas = app.areas();
+    ui.header(areas.header);
+    ui.parent(areas.parent);
+    ui.objects(areas.objects);
+    ui.preview(areas.preview);
+    ui.status(areas.status);
+    ui.bar(areas.bar);
+    if let Some(overlay) = &app.overlay {
+        ui.overlay(overlay, areas.overlay(area.width, area.height));
+    }
+}
+
+impl Ui<'_, '_> {
+    fn fg(&self, role: Role) -> Style {
+        self.theme.fg(role)
+    }
+
+    fn span<'s>(&self, role: Role, text: impl Into<std::borrow::Cow<'s, str>>) -> Span<'s> {
+        Span::styled(text, self.fg(role))
+    }
+
+    fn line(&mut self, area: Rect, y: u16, line: Line<'_>, wash: Option<Style>) {
+        if y >= area.height {
+            return;
+        }
+        let row = Rect::new(area.x, area.y + y, area.width, 1);
+        if let Some(wash) = wash {
+            self.frame.buffer_mut().set_style(row, wash);
+        }
+        self.frame.render_widget(line, row);
+    }
+
+    fn dialog(&mut self, area: Rect, title: &str) -> Rect {
+        self.frame.render_widget(Clear, area);
+        let ground = match self.theme.ground {
+            crate::theme::Ground::Theme => self.theme.base().patch(self.theme.wash_ground()),
+            _ => self.theme.base(),
+        };
+        let block = Block::bordered()
+            .border_set(self.level.border())
+            .border_style(self.fg(Role::border_focused))
+            .style(ground)
+            .title(Span::styled(
+                format!(" {title} "),
+                self.fg(Role::border_focused).add_modifier(Modifier::BOLD),
+            ));
+        let inner = block.inner(area);
+        self.frame.render_widget(block, area);
+        inner
+    }
+
+    fn panel(&mut self, area: Rect, title: Line<'_>, focused: bool) -> Rect {
+        let role = if focused { Role::border_focused } else { Role::border };
+        let block =
+            Block::bordered().border_set(self.level.border()).border_style(self.fg(role)).title(title);
+        let inner = block.inner(area);
+        self.frame.render_widget(block, area);
+        inner
+    }
+
+    fn focused(&self, focus: Focus) -> bool {
+        self.app.overlay.is_none() && self.app.focus == focus
+    }
+
+    fn header(&mut self, area: Rect) {
+        let app = self.app;
+        let conn = clean(&app.conn.label());
+        let uri = clean(&app.at.uri());
+        let room = usize::from(area.width).saturating_sub(2);
+        let conn = self.level.cut(&conn, room / 3);
+        let left = room.saturating_sub(width(&conn) + 2);
+        // The end of the path is what tells locations apart.
+        let uri = if width(&uri) > left {
+            let mut tail: &str = &uri;
+            while width(tail) + 1 > left {
+                let mut chars = tail.chars();
+                if chars.next().is_none() {
+                    break;
+                }
+                tail = chars.as_str();
+            }
+            format!("{}{tail}", self.level.glyph(Glyph::Ellipsis))
+        } else {
+            uri
+        };
+        let gap = room.saturating_sub(width(&uri) + width(&conn));
+        let line = Line::from(vec![
+            Span::raw(" "),
+            Span::styled(uri, self.fg(Role::accent).add_modifier(Modifier::BOLD)),
+            Span::raw(" ".repeat(gap)),
+            self.span(Role::text_dim, conn),
+        ]);
+        self.line(area, 0, line, None);
+    }
+
+    fn row(&self, entry: &Entry, cells: usize, detail: bool) -> Line<'static> {
+        let (glyph, role) = icon(entry);
+        let mut name = entry.name.clone();
+        if entry.kind == Kind::Bucket {
+            name.push('/');
+        }
+        let when = entry.modified.map(date).unwrap_or_default();
+        let bytes = if entry.kind == Kind::Object { size(entry.size) } else { String::new() };
+        let info = match detail {
+            false => String::new(),
+            true if cells >= 52 => format!(" {bytes:>6}  {when:16}"),
+            true if cells >= 34 => format!(" {bytes:>6}  {:10}", when.get(..10).unwrap_or("")),
+            true => format!(" {bytes:>6}"),
+        };
+        let room = cells.saturating_sub(width(&info) + 2);
+        let name = self.level.cut(&name, room);
+        let pad = " ".repeat(room.saturating_sub(width(&name)));
+        Line::from(vec![
+            self.span(role, format!("{} ", self.level.glyph(glyph))),
+            self.span(role, name),
+            Span::raw(pad),
+            self.span(Role::text_faint, info),
+        ])
+    }
+
+    fn parent(&mut self, area: Rect) {
+        if area.width == 0 {
+            return;
+        }
+        let app = self.app;
+        let Some(up) = app.at.parent() else {
+            self.panel(area, Line::default(), false);
+            return;
+        };
+        let title = if up.is_root() { "buckets" } else { "parent" };
+        let inner = self.panel(area, Line::from(self.span(Role::text_dim, title)), false);
+        let empty = Listing::default();
+        let entries = &app.listings.get(&up).unwrap_or(&empty).entries;
+        let at = entries.iter().position(|e| e.key == app.at.key_in_parent());
+        let rows = usize::from(inner.height);
+        let offset = overlay_offset(at.unwrap_or(0), rows);
+        for (y, entry) in entries.iter().enumerate().skip(offset).take(rows) {
+            let here = Some(y) == at;
+            let mark = if here { self.level.glyph(Glyph::Cursor) } else { " " };
+            let mut line = self.row(entry, usize::from(inner.width).saturating_sub(1), false);
+            line.spans.insert(0, self.span(Role::text_dim, mark));
+            let wash = here.then(|| self.theme.wash(Role::marked_bg));
+            self.line(inner, (y - offset) as u16, line, wash);
+        }
+    }
+
+    fn objects(&mut self, area: Rect) {
+        if area.width == 0 {
+            return;
+        }
+        let app = self.app;
+        let focused = self.focused(Focus::Objects);
+        let empty = Listing::default();
+        let listing = app.listing().unwrap_or(&empty);
+        let more = if listing.next.is_some() { "+" } else { "" };
+        let total = listing.entries.len();
+        let count = if app.filter.text.is_empty() {
+            format!("{total}{more}")
+        } else {
+            format!("{} of {total}{more}", app.visible.len())
+        };
+        let mut title = vec![
+            self.span(Role::shortcut, "[1]"),
+            self.span(if focused { Role::border_focused } else { Role::text_dim }, "-Objects"),
+            self.span(Role::text_faint, format!(" {count}")),
+        ];
+        let arrow = if app.reverse { " reversed" } else { "" };
+        if app.sort != crate::app::Sort::Name || app.reverse {
+            title.push(self.span(Role::text_faint, format!(" by {}{arrow}", app.sort.name())));
+        }
+        let inner = self.panel(area, Line::from(title), focused);
+        if app.visible.is_empty() {
+            self.vacant(inner, listing, &app.at);
+            return;
+        }
+        let cells = usize::from(inner.width).saturating_sub(2);
+        for (y, row) in (app.offset..app.visible.len()).take(usize::from(inner.height)).enumerate() {
+            let Some(entry) = listing.entries.get(app.visible[row]) else {
+                continue;
+            };
+            let cursor = row == app.cursor;
+            let marked = app.marks.contains(&entry.key) || app.ranged(row);
+            let mut line = self.row(entry, cells, true);
+            let bar = if cursor { self.level.glyph(Glyph::Cursor) } else { " " };
+            let dot = if marked { self.level.glyph(Glyph::Marked) } else { " " };
+            line.spans.insert(0, self.span(Role::marked, dot));
+            line.spans.insert(0, self.span(Role::border_focused, if focused { bar } else { " " }));
+            let wash = if cursor && focused {
+                Some(self.theme.wash(Role::selection))
+            } else if marked || cursor {
+                Some(self.theme.wash(Role::marked_bg))
+            } else {
+                None
+            };
+            self.line(inner, y as u16, line, wash);
+        }
+    }
+
+    fn vacant(&mut self, area: Rect, listing: &Listing, at: &Location) {
+        let key = |a| self.app.keymap.label(a).to_owned();
+        let (text, role) = if let Some(error) = &listing.error {
+            let hint = if error.denied() && at.is_root() {
+                format!("These credentials cannot list buckets. {} opens one by name.", key(Action::Goto))
+            } else {
+                format!("{}: retry. {}: another connection.", key(Action::Refresh), key(Action::Connections))
+            };
+            (format!("{}\n\n{hint}", error.message), Role::error)
+        } else if listing.loading {
+            ("loading".into(), Role::text_dim)
+        } else if !self.app.filter.text.is_empty() {
+            ("Nothing matches the filter. Esc clears it.".into(), Role::text_dim)
+        } else if at.is_root() {
+            (format!("No buckets. {} opens one by name.", key(Action::Goto)), Role::text_dim)
+        } else {
+            (format!("Nothing here. h: parent. {}: refresh.", key(Action::Refresh)), Role::text_dim)
+        };
+        self.wrapped(area, &text, role);
+    }
+
+    fn wrapped(&mut self, area: Rect, text: &str, role: Role) {
+        let body =
+            Paragraph::new(text.to_owned()).style(self.fg(role)).wrap(ratatui::widgets::Wrap { trim: false });
+        self.frame.render_widget(body, area);
+    }
+
+    fn preview(&mut self, area: Rect) {
+        if area.width == 0 {
+            return;
+        }
+        let app = self.app;
+        let focused = self.focused(Focus::Preview);
+        let mut title = vec![self.span(Role::shortcut, "[2]"), self.span(Role::text_dim, "-")];
+        for (i, tab) in Tab::ALL.into_iter().enumerate() {
+            if i > 0 {
+                title.push(self.span(Role::text_faint, " - "));
+            }
+            title.push(if tab == app.tab {
+                let role = if focused { Role::border_focused } else { Role::text };
+                Span::styled(tab.name(), self.fg(role).add_modifier(Modifier::BOLD | Modifier::UNDERLINED))
+            } else {
+                self.span(Role::text_faint, tab.name())
+            });
+        }
+        let cut = app
+            .preview
+            .as_ref()
+            .is_some_and(|p| matches!(&p.shown, Shown::Ready { doc, .. } if doc.truncated));
+        if cut && app.tab != Tab::Info {
+            title.push(self.span(Role::warning, " truncated"));
+        }
+        let inner = self.panel(area, Line::from(title), focused);
+        match app.preview.as_ref().map(|p| &p.shown) {
+            Some(Shown::Loading) => self.wrapped(inner, "loading", Role::text_dim),
+            Some(Shown::Failed(e)) => {
+                let text = format!("{}\n\n{}: retry", e.message, app.keymap.label(Action::Refresh));
+                self.wrapped(inner, &text, Role::error);
+            }
+            Some(Shown::Ready { .. }) => {
+                let rows = usize::from(inner.height);
+                for (y, n) in (app.scroll..app.lines.len()).take(rows).enumerate() {
+                    let spans: Vec<_> =
+                        app.lines[n].iter().map(|s| self.span(s.role, s.text.as_str())).collect();
+                    let hit = app.matches.binary_search(&n).is_ok();
+                    let wash = hit.then(|| self.theme.wash(Role::match_bg));
+                    self.line(inner, y as u16, Line::from(spans), wash);
+                }
+            }
+            None => self.child(inner),
+        }
+    }
+
+    fn child(&mut self, area: Rect) {
+        let app = self.app;
+        let Some(at) = app.entry().and_then(|e| App::child(&app.at, e)) else {
+            return;
+        };
+        let Some(listing) = app.listings.get(&at) else {
+            self.wrapped(area, "loading", Role::text_dim);
+            return;
+        };
+        if listing.entries.is_empty() {
+            let text = match &listing.error {
+                Some(e) => (e.message.clone(), Role::error),
+                None if listing.loading => ("loading".into(), Role::text_dim),
+                None => ("empty".into(), Role::text_dim),
+            };
+            self.wrapped(area, &text.0, text.1);
+            return;
+        }
+        for (y, entry) in listing.entries.iter().take(usize::from(area.height)).enumerate() {
+            let line = self.row(entry, usize::from(area.width), true);
+            self.line(area, y as u16, line, None);
+        }
+    }
+
+    fn status(&mut self, area: Rect) {
+        let app = self.app;
+        if app.filtering || app.searching {
+            let (label, input) =
+                if app.searching { ("search: ", &app.search) } else { ("filter: ", &app.filter) };
+            self.input(area, label, input);
+            return;
+        }
+        let mut spans = vec![Span::raw(" ")];
+        for job in &app.jobs {
+            let down = self.level.glyph(Glyph::Down);
+            let text = match &job.phase {
+                Phase::Planning => format!("{down} listing what to download  "),
+                Phase::Running { done, files, bytes, total, .. } => {
+                    let percent = (bytes * 100).checked_div(*total).unwrap_or(100);
+                    format!("{down} {done}/{files} files {} of {} {percent}%  ", size(*bytes), size(*total))
+                }
+            };
+            spans.push(self.span(Role::info, text));
+        }
+        if let Some(toast) = &app.toast {
+            let (role, prefix) = match toast.tone {
+                Tone::Info => (Role::text_dim, ""),
+                Tone::Success => (Role::success, ""),
+                Tone::Error => (Role::error, "error: "),
+            };
+            spans.push(self.span(role, format!("{prefix}{}", toast.text)));
+        } else {
+            let dot = self.level.glyph(Glyph::Dot);
+            let mut facts = vec![];
+            if !app.visible.is_empty() {
+                facts.push(format!("{}/{}", app.cursor + 1, app.visible.len()));
+            }
+            if !app.marks.is_empty() || app.anchor.is_some() {
+                let picked = app.selection();
+                facts.push(format!(
+                    "{} selected {}",
+                    picked.len(),
+                    size(picked.iter().map(|t| t.size).sum())
+                ));
+            }
+            if !app.filter.text.is_empty() {
+                facts.push(format!("filter: {}", app.filter.text));
+            }
+            if app.listing().is_some_and(|l| l.loading) {
+                facts.push("loading".into());
+            }
+            if app.listing().is_some_and(|l| l.error.is_some() && !l.entries.is_empty()) {
+                facts.push("listing incomplete, r retries".into());
+            }
+            if !app.search.text.is_empty() {
+                facts.push(format!("{} matching lines", app.matches.len()));
+            }
+            if app.focus == Focus::Preview && !app.lines.is_empty() {
+                facts.push(format!("line {} of {}", app.scroll + 1, app.lines.len()));
+            }
+            spans.push(self.span(Role::text_dim, facts.join(&format!(" {dot} "))));
+        }
+        self.line(area, 0, Line::from(spans), None);
+    }
+
+    fn bar(&mut self, area: Rect) {
+        let mut spans = vec![];
+        for (key, name, _) in self.app.bar_shown() {
+            spans.push(Span::raw(" "));
+            spans.push(self.span(Role::shortcut, key));
+            spans.push(self.span(Role::text_dim, format!(" {name}  ")));
+        }
+        self.line(area, 0, Line::from(spans), None);
+    }
+
+    fn input(&mut self, area: Rect, label: &str, input: &Input) {
+        let room = usize::from(area.width).saturating_sub(width(label) + 2).max(1);
+        let mut before = &input.text[..input.cursor];
+        while width(before) >= room {
+            let mut chars = before.chars();
+            chars.next();
+            before = chars.as_str();
+        }
+        let shown = format!("{before}{}", &input.text[input.cursor..]);
+        let x = area.x + 1 + (width(label) + width(before)) as u16;
+        let line = Line::from(vec![
+            Span::raw(" "),
+            self.span(Role::accent, label.to_owned()),
+            self.span(Role::text, shown),
+        ]);
+        self.line(area, 0, line, None);
+        self.frame.set_cursor_position(Position::new(x.min(area.right().saturating_sub(1)), area.y));
+    }
+
+    fn below(area: Rect, y: u16) -> Rect {
+        let y = y.min(area.height);
+        Rect::new(area.x, area.y + y, area.width, area.height - y)
+    }
+
+    fn choices(&mut self, area: Rect, cursor: usize, rows: Vec<Line<'_>>) {
+        let shown = usize::from(area.height);
+        let offset = overlay_offset(cursor, shown);
+        for (y, mut line) in rows.into_iter().enumerate().skip(offset).take(shown) {
+            let here = y == cursor;
+            let mark = if here { self.level.glyph(Glyph::Cursor) } else { " " };
+            line.spans.insert(0, self.span(Role::border_focused, mark));
+            let wash = here.then(|| self.theme.wash(Role::selection));
+            self.line(area, (y - offset) as u16, line, wash);
+        }
+    }
+
+    fn overlay(&mut self, overlay: &Overlay, area: Rect) {
+        let app = self.app;
+        match overlay {
+            Overlay::Palette { input, cursor } => {
+                let inner = self.dialog(area, "Commands");
+                self.input(inner, "> ", input);
+                let rows = app
+                    .palette_rows(&input.text)
+                    .into_iter()
+                    .map(|s| {
+                        let off = app.unavailable(s.action);
+                        let name = if off.is_some() { Role::text_faint } else { Role::text };
+                        let note = off.map_or_else(|| s.help.to_owned(), |why| format!("unavailable: {why}"));
+                        Line::from(vec![
+                            self.span(Role::shortcut, format!("{:<9}", app.keymap.label(s.action))),
+                            self.span(Role::text_faint, format!("{:<8} ", s.group)),
+                            self.span(name, format!("{:<21}", s.name)),
+                            self.span(Role::text_dim, note),
+                        ])
+                    })
+                    .collect();
+                self.choices(Self::below(inner, 1), *cursor, rows);
+            }
+            Overlay::Themes { cursor, .. } => {
+                let inner = self.dialog(area, "Theme: enter keeps, esc restores");
+                let rows =
+                    app.themes.iter().map(|t| Line::from(self.span(Role::text, t.0.as_str()))).collect();
+                self.choices(inner, *cursor, rows);
+            }
+            Overlay::Connections { input, cursor } => {
+                let inner = self.dialog(area, "Connections");
+                self.input(inner, "> ", input);
+                let choices = app.connection_rows(&input.text);
+                if choices.is_empty() {
+                    let text = "None found. Add a profile to ~/.aws/credentials or a [connections.name] table to the config.";
+                    self.wrapped(Self::below(inner, 1), text, Role::text_dim);
+                    return;
+                }
+                let rows = choices
+                    .iter()
+                    .map(|c| {
+                        let (name, kind) = match c {
+                            Choice::Connection(n) => (n, "s3ek config"),
+                            Choice::Profile(n) => (n, "AWS profile"),
+                        };
+                        Line::from(vec![
+                            self.span(Role::text_faint, format!("{kind:<12} ")),
+                            self.span(Role::text, clean(name)),
+                        ])
+                    })
+                    .collect();
+                self.choices(Self::below(inner, 1), *cursor, rows);
+            }
+            Overlay::Goto(input) => {
+                let inner = self.dialog(Self::short(area, 4), "Go to bucket or prefix");
+                self.input(inner, "", input);
+                let line =
+                    Line::from(self.span(Role::text_dim, " s3://bucket/prefix/   enter: go   esc: cancel"));
+                self.line(inner, 1, line, None);
+            }
+            Overlay::Download { input, targets, error, hints } => {
+                self.download(area, input, targets, error.as_deref(), hints)
+            }
+            Overlay::Conflict { plan, cursor, .. } => {
+                let inner = self.dialog(Self::short(area, 9), "Files exist");
+                let text = format!("{} of {} files already exist in", plan.conflicts, plan.items.len());
+                self.line(inner, 0, Line::from(self.span(Role::warning, text)), None);
+                let dest = self.level.cut(&clean(&plan.dest.to_string_lossy()), usize::from(inner.width));
+                self.line(inner, 1, Line::from(self.span(Role::text, dest)), None);
+                if !plan.rejected.is_empty() {
+                    let text = format!("{} keys have no safe local path", plan.rejected.len());
+                    self.line(inner, 2, Line::from(self.span(Role::warning, text)), None);
+                }
+                let rows = CONFLICT.iter().map(|c| Line::from(self.span(Role::text, *c))).collect();
+                self.choices(Self::below(inner, 4), *cursor, rows);
+            }
+            Overlay::Quit => {
+                let inner = self.dialog(Self::short(area, 5), "Quit");
+                let text =
+                    format!("{} download(s) still running; unfinished files are discarded.", app.jobs.len());
+                self.line(inner, 0, Line::from(self.span(Role::warning, text)), None);
+                self.line(
+                    inner,
+                    2,
+                    Line::from(self.span(Role::text_dim, "y: quit   enter, esc: stay")),
+                    None,
+                );
+            }
+            Overlay::Log { cursor } => {
+                let inner = self.dialog(area, "Command log: y copies the line");
+                if app.log.is_empty() {
+                    self.wrapped(inner, "Nothing ran yet.", Role::text_dim);
+                }
+                let room = usize::from(inner.width).saturating_sub(3);
+                let rows = app
+                    .log
+                    .iter()
+                    .map(|(tone, text)| {
+                        let (role, sign) = match tone {
+                            Tone::Error => (Role::error, "! "),
+                            _ => (Role::text, "$ "),
+                        };
+                        let text = self.level.cut(&clean(text), room);
+                        Line::from(vec![self.span(Role::text_faint, sign), self.span(role, text)])
+                    })
+                    .collect();
+                self.choices(inner, *cursor, rows);
+            }
+            Overlay::Diagnostics { scroll } => {
+                let inner = self.dialog(area, "Configuration: esc continues");
+                let notes: Vec<String> = app.diagnostics.iter().skip(*scroll).map(|n| clean(n)).collect();
+                if notes.is_empty() {
+                    self.wrapped(inner, "No problems.", Role::text_dim);
+                } else {
+                    self.wrapped(inner, &notes.join("\n"), Role::warning);
+                }
+            }
+        }
+    }
+
+    fn short(area: Rect, height: u16) -> Rect {
+        let height = height.min(area.height);
+        Rect { y: area.y + (area.height - height) / 2, height, ..area }
+    }
+
+    fn download(
+        &mut self,
+        area: Rect,
+        input: &Input,
+        targets: &[Target],
+        error: Option<&str>,
+        hints: &[String],
+    ) {
+        let app = self.app;
+        let inner = self.dialog(Self::short(area, 12), "Download");
+        let room = usize::from(inner.width).saturating_sub(1);
+        let objects = targets.iter().filter(|t| t.kind == Kind::Object).count();
+        let bytes = size(targets.iter().map(|t| t.size).sum());
+        let what = match targets {
+            [one] if one.kind == Kind::Object => format!("{} ({bytes})", one.uri()),
+            [one] => format!("{} and everything below it", one.uri()),
+            many => format!("{objects} objects ({bytes}), {} prefixes or buckets", many.len() - objects),
+        };
+        let what = self.level.cut(&clean(&what), room);
+        self.line(inner, 0, Line::from(self.span(Role::text_dim, format!(" {what}"))), None);
+        self.input(Self::below(inner, 2), "to: ", input);
+        let keys = " enter: download   tab: complete   ctrl-u: clear   esc: cancel";
+        self.line(inner, 4, Line::from(self.span(Role::text_faint, keys)), None);
+        if let Some(error) = error {
+            self.line(inner, 6, Line::from(self.span(Role::error, format!(" {error}"))), None);
+        } else if hints.is_empty() {
+            for (i, command) in app.download_commands(targets, &input.text).iter().take(4).enumerate() {
+                let text = self.level.cut(&clean(&format!("$ {command}")), room);
+                self.line(
+                    inner,
+                    6 + i as u16,
+                    Line::from(self.span(Role::text_faint, format!(" {text}"))),
+                    None,
+                );
+            }
+        } else {
+            for (i, hint) in hints.iter().take(4).enumerate() {
+                let text = self.level.cut(&clean(hint), room);
+                self.line(
+                    inner,
+                    6 + i as u16,
+                    Line::from(self.span(Role::text_dim, format!(" {text}"))),
+                    None,
+                );
+            }
+        }
+    }
+}

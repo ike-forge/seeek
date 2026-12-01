@@ -1,0 +1,34 @@
+# Architecture
+
+`update(Msg) -> Vec<Effect>` is pure (`app.rs`). `run.rs` interprets effects;
+every result comes back as a `Msg`. `ui.rs` draws and decides nothing;
+`layout.rs` is the geometry both sides compute from the terminal size.
+
+| Module | Owns |
+|---|---|
+| `settings.rs` | every setting, once: flag, env, TOML key, example, dump |
+| `config.rs` | layers, diagnostics, which credentials win |
+| `keys.rs` | the one key table |
+| `s3.rs` | AWS SDK: listing, ranged reads, download plans, downloads |
+| `location.rs` | URIs, and the mapping of keys to local paths |
+| `preview.rs` | bytes to styled lines |
+| `theme.rs` | roles and palettes |
+
+## Decisions
+
+- **Read-only.** No code path writes to S3.
+- **Stale results are dropped by number.** Connections carry an epoch,
+  listings and previews a request id.
+- **Previews are bounded and debounced**: `preview_bytes` from the start of the
+  object, 120 ms after the cursor rests.
+- **Object content and keys are hostile.** Text passes `text::clean` before it
+  is drawn; keys pass `location::relative_path` before they become paths.
+- **Downloads go through a temporary sibling** renamed at the end; a drop guard
+  removes it, cancellation included.
+- **A picked connection inherits nothing but transport settings**, so one
+  endpoint never sees another's credentials. It applies to `c`; a connection
+  selected at startup is a layer like any other.
+- **Project files are fenced**: no secrets, no credential file paths
+  (`credential_process` runs commands), no TLS or billing settings.
+- **A named profile bypasses the SDK's default chain**, which would prefer
+  `AWS_ACCESS_KEY_ID`.

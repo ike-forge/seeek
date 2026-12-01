@@ -1,0 +1,1710 @@
+//! State and its pure update: messages in, effects out. No I/O, no clock.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::config::{Choice, Config, Connection, Credentials};
+use crate::fuzzy::Fuzzy;
+use crate::keys::{Action, Key, Keymap, SPECS, Spec, spec_of};
+use crate::layout;
+use crate::location::Location;
+use crate::preview::{Doc, Line, Tab, wrap_line};
+use crate::s3::{Entry, Failure, Head, Kind, Page, Plan, Target};
+use crate::text::{self, Input, shell};
+use crate::theme::{Depth, Ground, Theme, hex};
+
+const TOAST_TICKS: u8 = 20;
+const PREVIEWS: usize = 24;
+const LOG_LINES: usize = 500;
+
+#[derive(Debug, Clone, Default)]
+pub struct Listing {
+    pub entries: Vec<Entry>,
+    pub next: Option<String>,
+    pub loading: bool,
+    pub loaded: bool,
+    pub error: Option<Failure>,
+    request: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct View {
+    cursor: String,
+    filter: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Objects,
+    Preview,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sort {
+    Name,
+    Size,
+    Modified,
+}
+
+impl Sort {
+    fn parse(text: &str) -> Self {
+        match text {
+            "size" => Self::Size,
+            "modified" => Self::Modified,
+            _ => Self::Name,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Size => "size",
+            Self::Modified => "modified",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Shown {
+    Loading,
+    Failed(Failure),
+    Ready { doc: Arc<Doc>, head: Arc<Head> },
+}
+
+#[derive(Debug, Clone)]
+pub struct Preview {
+    pub id: (String, String),
+    pub entry: Entry,
+    pub shown: Shown,
+    request: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Phase {
+    Planning,
+    Running {
+        done: usize,
+        files: usize,
+        skipped: usize,
+        bytes: u64,
+        total: u64,
+        errors: usize,
+        rejected: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Job {
+    pub id: u64,
+    pub phase: Phase,
+}
+
+#[derive(Debug, Clone)]
+pub enum Overlay {
+    Palette { input: Input, cursor: usize },
+    Themes { cursor: usize, before: usize },
+    Connections { input: Input, cursor: usize },
+    Goto(Input),
+    Download { input: Input, targets: Vec<Target>, error: Option<String>, hints: Vec<String> },
+    Conflict { job: u64, plan: Plan, cursor: usize },
+    Quit,
+    Log { cursor: usize },
+    Diagnostics { scroll: usize },
+}
+
+pub const CONFLICT: [&str; 3] = ["cancel", "skip existing", "overwrite"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Info,
+    Success,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct Toast {
+    pub text: String,
+    pub tone: Tone,
+    ticks: u8,
+}
+
+#[derive(Debug, Clone)]
+pub enum Mouse {
+    Click,
+    Double,
+    ScrollUp,
+    ScrollDown,
+}
+
+#[derive(Debug)]
+pub enum Msg {
+    Key(Key),
+    Paste(String),
+    Mouse(Mouse, u16, u16),
+    Resize(u16, u16),
+    Tick,
+    HoverDue(u64),
+    Listed { epoch: u64, at: Location, request: u64, result: Result<Page, Failure> },
+    Previewed { epoch: u64, request: u64, result: Result<(Arc<Head>, Doc), Failure> },
+    Rendered { epoch: u64, request: u64, doc: Doc },
+    Planned { job: u64, result: Result<Plan, Failure> },
+    Progress { job: u64, bytes: u64 },
+    FileDone { job: u64, outcome: Result<bool, Failure> },
+    JobDone { job: u64 },
+    Profiles { epoch: u64, names: Vec<String> },
+    Completed { input: String, matches: Vec<String> },
+    Note(Tone, String),
+}
+
+#[derive(Debug, Clone)]
+pub enum Effect {
+    Connect {
+        epoch: u64,
+        conn: Connection,
+    },
+    List {
+        epoch: u64,
+        at: Location,
+        token: Option<String>,
+        request: u64,
+    },
+    /// Replaces the pending one.
+    Hover(u64),
+    Preview {
+        epoch: u64,
+        request: u64,
+        bucket: String,
+        entry: Entry,
+        limit: u64,
+        width: usize,
+    },
+    Render {
+        epoch: u64,
+        request: u64,
+        bucket: String,
+        entry: Entry,
+        head: Arc<Head>,
+        width: usize,
+    },
+    Plan {
+        job: u64,
+        epoch: u64,
+        targets: Vec<Target>,
+        input: String,
+    },
+    Download {
+        job: u64,
+        plan: Plan,
+        overwrite: bool,
+        concurrency: usize,
+    },
+    Forget {
+        job: u64,
+    },
+    Cancel,
+    Profiles {
+        epoch: u64,
+        conn: Connection,
+    },
+    Complete(String),
+    Yank(String),
+    SaveTheme(PathBuf, String),
+}
+
+pub struct App {
+    pub config: Config,
+    pub conn: Connection,
+    pub keymap: Keymap,
+    pub themes: Vec<(String, crate::theme::Palette)>,
+    pub theme: usize,
+    depth: Depth,
+    pub epoch: u64,
+    next_id: u64,
+    pub size: (u16, u16),
+    pub at: Location,
+    pub listings: BTreeMap<Location, Listing>,
+    views: BTreeMap<Location, View>,
+    pub visible: Vec<usize>,
+    pub cursor: usize,
+    pub offset: usize,
+    pub filter: Input,
+    pub filtering: bool,
+    pub marks: BTreeSet<String>,
+    pub anchor: Option<usize>,
+    history: Vec<Location>,
+    pub sort: Sort,
+    pub reverse: bool,
+    pub focus: Focus,
+    pub preview: Option<Preview>,
+    cache: Vec<Preview>,
+    pub tab: Tab,
+    pub wrap: bool,
+    pub zoom: bool,
+    pub lines: Vec<Line>,
+    pub scroll: usize,
+    pub search: Input,
+    pub searching: bool,
+    pub matches: Vec<usize>,
+    pub overlay: Option<Overlay>,
+    pub jobs: Vec<Job>,
+    pub profiles: Vec<String>,
+    pub toast: Option<Toast>,
+    pub log: Vec<(Tone, String)>,
+    pub diagnostics: Vec<String>,
+    recent: Vec<Action>,
+    hover: u64,
+    pub ticks: u64,
+    pub quit: bool,
+    home: Option<String>,
+    cwd: String,
+}
+
+pub struct Boot {
+    pub config: Config,
+    pub location: Option<Location>,
+    pub depth: Depth,
+    pub size: (u16, u16),
+    pub home: Option<String>,
+    pub cwd: String,
+}
+
+pub fn start(boot: Boot) -> (App, Vec<Effect>) {
+    let Boot { config, location, depth, size, home, cwd } = boot;
+    let mut notes = config.diagnostics.clone();
+    let keymap = Keymap::new(&config.keys, &mut notes);
+    let themes = crate::theme::catalogue(&config.themes, &mut notes);
+    let wanted = config.get("theme");
+    let theme = themes.iter().position(|t| t.0 == wanted).unwrap_or_else(|| {
+        notes.push(format!("theme {wanted:?} does not exist; using {}", themes[0].0));
+        0
+    });
+    let conn = config.connection();
+    let at = location.unwrap_or_else(|| Location::new(&conn.bucket, &conn.prefix));
+    let mut app = App {
+        sort: Sort::parse(config.get("sort")),
+        reverse: config.on("reverse"),
+        wrap: config.on("wrap"),
+        conn: conn.clone(),
+        config,
+        keymap,
+        themes,
+        theme,
+        depth,
+        epoch: 1,
+        next_id: 1,
+        size,
+        at: at.clone(),
+        listings: BTreeMap::new(),
+        views: BTreeMap::new(),
+        visible: vec![],
+        cursor: 0,
+        offset: 0,
+        filter: Input::default(),
+        filtering: false,
+        marks: BTreeSet::new(),
+        anchor: None,
+        history: vec![],
+        focus: Focus::Objects,
+        preview: None,
+        cache: vec![],
+        tab: Tab::Preview,
+        zoom: false,
+        lines: vec![],
+        scroll: 0,
+        search: Input::default(),
+        searching: false,
+        matches: vec![],
+        overlay: (!notes.is_empty()).then_some(Overlay::Diagnostics { scroll: 0 }),
+        jobs: vec![],
+        profiles: vec![],
+        toast: None,
+        log: vec![],
+        diagnostics: notes,
+        recent: vec![],
+        hover: 0,
+        ticks: 0,
+        quit: false,
+        home,
+        cwd,
+    };
+    let mut fx = vec![Effect::Connect { epoch: 1, conn }];
+    app.enter(at, &mut fx);
+    (app, fx)
+}
+
+impl App {
+    pub fn style(&self) -> Theme {
+        let ground = match self.config.get("background") {
+            "theme" => Ground::Theme,
+            "terminal" => Ground::Terminal,
+            value => hex(value).map_or(Ground::Theme, Ground::Fixed),
+        };
+        Theme { palette: self.themes[self.theme].1, depth: self.depth, ground }
+    }
+
+    pub fn areas(&self) -> layout::Areas {
+        layout::compute(self.size.0, self.size.1, self.zoom)
+    }
+
+    pub fn listing(&self) -> Option<&Listing> {
+        self.listings.get(&self.at)
+    }
+
+    pub fn entry(&self) -> Option<&Entry> {
+        self.listing()?.entries.get(*self.visible.get(self.cursor)?)
+    }
+
+    fn id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    /// Work the status line shows, so the runtime knows to keep ticking.
+    pub fn busy(&self) -> bool {
+        self.toast.is_some()
+            || !self.jobs.is_empty()
+            || self.listings.values().any(|l| l.loading)
+            || self.preview.as_ref().is_some_and(|p| matches!(p.shown, Shown::Loading))
+    }
+
+    fn say(&mut self, tone: Tone, text: impl Into<String>) {
+        let text = text::clean(&text.into());
+        if tone == Tone::Error {
+            self.record(tone, text.clone());
+        }
+        self.toast = Some(Toast { text, tone, ticks: TOAST_TICKS });
+    }
+
+    fn record(&mut self, tone: Tone, text: String) {
+        self.log.push((tone, text));
+        if self.log.len() > LOG_LINES {
+            self.log.remove(0);
+        }
+    }
+
+    fn aws(&mut self, command: String) {
+        let full = self.cli(&command);
+        self.record(Tone::Info, full);
+    }
+
+    /// The same request as an `aws` command line, without secrets.
+    pub fn cli(&self, command: &str) -> String {
+        let mut out = format!("aws {command}");
+        if let Credentials::Profile(p) = &self.conn.credentials {
+            out += &format!(" --profile {}", shell(p));
+        }
+        if self.conn.credentials == Credentials::Anonymous {
+            out += " --no-sign-request";
+        }
+        if !self.conn.endpoint.is_empty() {
+            out += &format!(" --endpoint-url {}", shell(&self.conn.endpoint));
+        }
+        if !self.conn.region.is_empty() {
+            out += &format!(" --region {}", shell(&self.conn.region));
+        }
+        if self.conn.request_payer {
+            out += " --request-payer requester";
+        }
+        out
+    }
+
+    fn fetch(&mut self, at: &Location, fx: &mut Vec<Effect>) {
+        let request = self.id();
+        let listing = self.listings.entry(at.clone()).or_default();
+        let token = listing.next.clone();
+        listing.loading = true;
+        listing.error = None;
+        listing.request = request;
+        if token.is_none() {
+            self.aws(if at.is_root() {
+                "s3api list-buckets".into()
+            } else {
+                format!(
+                    "s3api list-objects-v2 --bucket {} --prefix {} --delimiter /",
+                    shell(&at.bucket),
+                    shell(&at.prefix)
+                )
+            });
+        }
+        fx.push(Effect::List { epoch: self.epoch, at: at.clone(), token, request });
+    }
+
+    fn ensure(&mut self, at: &Location, fx: &mut Vec<Effect>) {
+        let known = self.listings.get(at).is_some_and(|l| l.loading || l.loaded);
+        if !known {
+            self.fetch(at, fx);
+        }
+    }
+
+    fn more(&mut self, fx: &mut Vec<Effect>) {
+        let Some(listing) = self.listing() else {
+            return;
+        };
+        let limit = self.config.int("list_limit") as usize;
+        let near = self.cursor + 50 >= self.visible.len();
+        let wanted = listing.entries.len() < limit || (near && self.filter.text.is_empty());
+        if listing.next.is_some() && !listing.loading && listing.error.is_none() && wanted {
+            let at = self.at.clone();
+            self.fetch(&at, fx);
+        }
+    }
+
+    fn save_view(&mut self) {
+        let cursor = self.entry().map(|e| e.key.clone()).unwrap_or_default();
+        let filter = self.filter.text.clone();
+        self.views.insert(self.at.clone(), View { cursor, filter });
+    }
+
+    fn enter(&mut self, at: Location, fx: &mut Vec<Effect>) {
+        let view = self.views.get(&at).cloned().unwrap_or_default();
+        self.at = at.clone();
+        self.filter = Input::new(&view.filter);
+        self.filtering = false;
+        self.marks.clear();
+        self.anchor = None;
+        self.cursor = 0;
+        self.offset = 0;
+        self.focus = Focus::Objects;
+        self.ensure(&at, fx);
+        // The parent column; a denied parent must not disturb the listing.
+        if let Some(up) = at.parent().filter(|up| !up.is_root() || self.conn.bucket.is_empty()) {
+            self.ensure(&up, fx);
+        }
+        self.arrange(Some(&view.cursor));
+        self.hovered(fx);
+    }
+
+    fn go(&mut self, at: Location, fx: &mut Vec<Effect>) {
+        if at == self.at {
+            return;
+        }
+        self.save_view();
+        self.history.push(self.at.clone());
+        self.enter(at, fx);
+    }
+
+    /// Recomputes what is shown, keeping the cursor on `key`.
+    fn arrange(&mut self, key: Option<&str>) {
+        let (sort, reverse) = (self.sort, self.reverse);
+        let query = self.filter.text.to_lowercase();
+        let empty = Listing::default();
+        let listing = self.listings.get(&self.at).unwrap_or(&empty);
+        let mut visible: Vec<usize> = (0..listing.entries.len())
+            .filter(|i| query.is_empty() || listing.entries[*i].name.to_lowercase().contains(&query))
+            .collect();
+        visible.sort_by(|a, b| {
+            let (a, b) = (&listing.entries[*a], &listing.entries[*b]);
+            let order = match sort {
+                Sort::Name => std::cmp::Ordering::Equal,
+                Sort::Size => a.size.cmp(&b.size),
+                Sort::Modified => a.modified.cmp(&b.modified),
+            }
+            .then_with(|| a.key.cmp(&b.key));
+            a.kind.cmp(&b.kind).then(if reverse { order.reverse() } else { order })
+        });
+        let found = key.and_then(|k| visible.iter().position(|i| listing.entries[*i].key == k));
+        self.cursor = found.unwrap_or(self.cursor).min(visible.len().saturating_sub(1));
+        self.visible = visible;
+        self.follow();
+    }
+
+    fn follow(&mut self) {
+        let rows = self.areas().rows();
+        self.offset = self
+            .offset
+            .min(self.cursor)
+            .max((self.cursor + 1).saturating_sub(rows))
+            .min(self.visible.len().saturating_sub(rows));
+    }
+
+    fn rearrange(&mut self, fx: &mut Vec<Effect>) {
+        let key = self.entry().map(|e| e.key.clone());
+        self.arrange(key.as_deref());
+        self.hovered(fx);
+    }
+
+    fn refresh(&mut self, fx: &mut Vec<Effect>) {
+        let at = self.at.clone();
+        self.save_view();
+        self.listings
+            .retain(|l, _| !at.is_root() && !(l.bucket == at.bucket && l.prefix.starts_with(&at.prefix)));
+        self.cache.clear();
+        self.preview = None;
+        let view = self.views.get(&at).cloned().unwrap_or_default();
+        self.ensure(&at, fx);
+        self.visible.clear();
+        self.arrange(Some(&view.cursor));
+        self.relayout(fx);
+    }
+
+    /// Where an entry of `at` leads.
+    pub fn child(at: &Location, entry: &Entry) -> Option<Location> {
+        match entry.kind {
+            Kind::Bucket => Some(Location { bucket: entry.key.clone(), prefix: String::new() }),
+            Kind::Prefix => Some(Location { bucket: at.bucket.clone(), prefix: entry.key.clone() }),
+            Kind::Object => None,
+        }
+    }
+
+    fn step(&mut self, to: usize, fx: &mut Vec<Effect>) {
+        self.cursor = to.min(self.visible.len().saturating_sub(1));
+        self.follow();
+        self.more(fx);
+        self.hovered(fx);
+    }
+
+    /// Rows in the visual range.
+    pub fn ranged(&self, row: usize) -> bool {
+        self.anchor.is_some_and(|a| (a.min(self.cursor)..=a.max(self.cursor)).contains(&row))
+    }
+
+    /// The visual range and the marks, else the cursor row.
+    pub fn selection(&self) -> Vec<Target> {
+        let Some(listing) = self.listing() else {
+            return vec![];
+        };
+        let mut keys = self.marks.clone();
+        for (row, i) in self.visible.iter().enumerate() {
+            if self.ranged(row) {
+                keys.insert(listing.entries[*i].key.clone());
+            }
+        }
+        if keys.is_empty() {
+            keys.extend(self.entry().map(|e| e.key.clone()));
+        }
+        listing
+            .entries
+            .iter()
+            .filter(|e| keys.contains(&e.key))
+            .map(|e| Target {
+                kind: e.kind,
+                bucket: if e.kind == Kind::Bucket { e.key.clone() } else { self.at.bucket.clone() },
+                key: if e.kind == Kind::Bucket { String::new() } else { e.key.clone() },
+                size: e.size,
+            })
+            .collect()
+    }
+
+    fn hovered(&mut self, fx: &mut Vec<Effect>) {
+        let id = self.entry().map(|e| (self.at.bucket.clone(), e.key.clone()));
+        let current = self.preview.as_ref().map(|p| p.id.clone());
+        let Some(entry) = self.entry().cloned() else {
+            self.preview = None;
+            self.relayout(fx);
+            return;
+        };
+        if id == current && entry.kind == Kind::Object {
+            return;
+        }
+        self.scroll = 0;
+        self.search = Input::default();
+        self.searching = false;
+        self.hover += 1;
+        self.preview = None;
+        if entry.kind == Kind::Object {
+            let id = id.unwrap_or_default();
+            let cached = self.cache.iter().find(|p| p.id == id && p.entry == entry).cloned();
+            let fresh = cached.is_none();
+            self.preview = Some(cached.unwrap_or(Preview { id, entry, shown: Shown::Loading, request: 0 }));
+            if fresh {
+                fx.push(Effect::Hover(self.hover));
+            }
+        } else if let Some(child) = Self::child(&self.at, &entry)
+            && !self.listings.get(&child).is_some_and(|l| l.loaded || l.loading)
+        {
+            fx.push(Effect::Hover(self.hover));
+        }
+        self.relayout(fx);
+    }
+
+    fn hover_due(&mut self, fx: &mut Vec<Effect>) {
+        let Some(entry) = self.entry().cloned() else {
+            return;
+        };
+        if let Some(child) = Self::child(&self.at, &entry) {
+            self.ensure(&child, fx);
+            return;
+        }
+        let request = self.id();
+        let width = self.areas().preview_width();
+        let limit = self.config.int("preview_bytes");
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        if !matches!(preview.shown, Shown::Loading) {
+            return;
+        }
+        preview.request = request;
+        let bucket = self.at.bucket.clone();
+        self.aws(format!(
+            "s3api get-object --bucket {} --key {} --range bytes=0-{} /dev/stdout",
+            shell(&bucket),
+            shell(&entry.key),
+            limit - 1
+        ));
+        fx.push(Effect::Preview { epoch: self.epoch, request, bucket, entry, limit, width });
+    }
+
+    fn show(&mut self, shown: Shown, fx: &mut Vec<Effect>) {
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        preview.shown = shown;
+        if matches!(preview.shown, Shown::Ready { .. }) {
+            let done = preview.clone();
+            self.cache.retain(|p| p.id != done.id);
+            self.cache.push(done);
+            if self.cache.len() > PREVIEWS {
+                self.cache.remove(0);
+            }
+        }
+        self.relayout(fx);
+    }
+
+    /// Lines as the panel draws them; asks for a new rendering when the width changed.
+    fn relayout(&mut self, fx: &mut Vec<Effect>) {
+        let width = self.areas().preview_width();
+        self.lines = match self.preview.as_ref().map(|p| &p.shown) {
+            Some(Shown::Ready { doc, .. }) => {
+                let lines = doc.lines(self.tab);
+                if self.wrap {
+                    lines.iter().flat_map(|l| wrap_line(l, width)).collect()
+                } else {
+                    lines.to_vec()
+                }
+            }
+            _ => vec![],
+        };
+        self.scroll_to(self.scroll);
+        self.find();
+        let request = self.id();
+        let (epoch, bucket) = (self.epoch, self.at.bucket.clone());
+        if let Some(preview) = &mut self.preview
+            && let Shown::Ready { doc, head } = &preview.shown
+            && doc.fluid
+            && doc.width != width
+        {
+            preview.request = request;
+            fx.push(Effect::Render {
+                epoch,
+                request,
+                bucket,
+                entry: preview.entry.clone(),
+                head: head.clone(),
+                width,
+            });
+        }
+    }
+
+    fn scroll_to(&mut self, to: usize) {
+        let rows = self.areas().preview_rows();
+        self.scroll = to.min(self.lines.len().saturating_sub(rows));
+    }
+
+    fn find(&mut self) {
+        let query = self.search.text.to_lowercase();
+        self.matches = if query.is_empty() {
+            vec![]
+        } else {
+            let text = |l: &Line| l.iter().map(|s| s.text.to_lowercase()).collect::<String>();
+            (0..self.lines.len()).filter(|i| text(&self.lines[*i]).contains(&query)).collect()
+        };
+    }
+
+    fn next_match(&mut self, forward: bool) {
+        let bottom = self.lines.len().saturating_sub(self.areas().preview_rows());
+        // Matches below the last scroll position are already on screen there.
+        let past = |m: &&usize| (**m).min(bottom) > self.scroll;
+        let before = |m: &&usize| (**m).min(bottom) < self.scroll;
+        let hit = if forward {
+            self.matches.iter().find(past).or(self.matches.first())
+        } else {
+            self.matches.iter().rev().find(before).or(self.matches.last())
+        };
+        match hit.copied() {
+            Some(line) => self.scroll_to(line),
+            None => self.say(Tone::Info, "no match; / searches the preview"),
+        }
+    }
+
+    fn connect(&mut self, conn: Connection, fx: &mut Vec<Effect>) {
+        self.epoch += 1;
+        self.conn = conn.clone();
+        self.listings.clear();
+        self.views.clear();
+        self.history.clear();
+        self.cache.clear();
+        self.preview = None;
+        self.say(Tone::Info, format!("connection: {}", conn.label()));
+        fx.push(Effect::Connect { epoch: self.epoch, conn: conn.clone() });
+        self.enter(Location::new(&conn.bucket, &conn.prefix), fx);
+    }
+
+    fn close(&mut self, job: u64) {
+        self.jobs.retain(|j| j.id != job);
+    }
+
+    pub fn act(&mut self, action: Action) -> Vec<Effect> {
+        let mut fx = vec![];
+        self.perform(action, &mut fx);
+        fx
+    }
+
+    fn perform(&mut self, action: Action, fx: &mut Vec<Effect>) {
+        if let Some(why) = self.unavailable(action) {
+            self.say(Tone::Info, why);
+            return;
+        }
+        if self.focus == Focus::Preview && self.scroll_action(action, fx) {
+            return;
+        }
+        let page = (self.areas().rows() / 2).max(1);
+        match action {
+            Action::Down => self.step(self.cursor + 1, fx),
+            Action::Up => self.step(self.cursor.saturating_sub(1), fx),
+            Action::Bottom => self.step(usize::MAX, fx),
+            Action::Top => self.step(0, fx),
+            Action::HalfDown => self.step(self.cursor + page, fx),
+            Action::HalfUp => self.step(self.cursor.saturating_sub(page), fx),
+            Action::Open => {
+                if let Some(entry) = self.entry().cloned() {
+                    match Self::child(&self.at, &entry) {
+                        Some(child) => self.go(child, fx),
+                        None => self.focus_preview(fx),
+                    }
+                }
+            }
+            Action::Parent => {
+                if let Some(up) = self.at.parent() {
+                    let key = self.at.key_in_parent().to_owned();
+                    self.views.entry(up.clone()).or_default().cursor = key;
+                    self.go(up, fx);
+                }
+            }
+            Action::Back => {
+                if let Some(at) = self.history.pop() {
+                    self.save_view();
+                    self.enter(at, fx);
+                }
+            }
+            Action::Mark => {
+                if let Some(key) = self.entry().map(|e| e.key.clone()) {
+                    if !self.marks.remove(&key) {
+                        self.marks.insert(key);
+                    }
+                    self.step(self.cursor + 1, fx);
+                }
+            }
+            Action::Visual => {
+                self.anchor = match self.anchor {
+                    Some(_) => {
+                        self.marks = self
+                            .selection()
+                            .into_iter()
+                            .map(|t| if t.kind == Kind::Bucket { t.bucket } else { t.key })
+                            .collect();
+                        None
+                    }
+                    None => Some(self.cursor),
+                };
+            }
+            Action::Yank => {
+                let uris: Vec<String> = self.selection().iter().map(Target::uri).collect();
+                self.say(
+                    Tone::Success,
+                    match uris.as_slice() {
+                        [one] => format!("copied {one}"),
+                        many => format!("copied {} URIs", many.len()),
+                    },
+                );
+                fx.push(Effect::Yank(uris.join("\n")));
+            }
+            Action::Download => {
+                let targets = self.selection();
+                let input = Input::new(&self.default_path(&targets));
+                self.overlay = Some(Overlay::Download { input, targets, error: None, hints: vec![] });
+            }
+            Action::Filter if self.focus == Focus::Preview => {
+                self.search = Input::default();
+                self.searching = true;
+                self.find();
+            }
+            Action::Filter => {
+                self.anchor = None;
+                self.filtering = true;
+            }
+            Action::Sort => {
+                self.anchor = None;
+                self.sort = match self.sort {
+                    Sort::Name => Sort::Size,
+                    Sort::Size => Sort::Modified,
+                    Sort::Modified => Sort::Name,
+                };
+                self.rearrange(fx);
+            }
+            Action::Reverse => {
+                self.anchor = None;
+                self.reverse = !self.reverse;
+                self.rearrange(fx);
+            }
+            Action::Refresh => {
+                self.anchor = None;
+                self.refresh(fx);
+                self.say(Tone::Info, "refreshing");
+            }
+            Action::ScrollDown => self.scroll_to(self.scroll + (self.areas().preview_rows() / 2).max(1)),
+            Action::ScrollUp => {
+                let by = (self.areas().preview_rows() / 2).max(1);
+                self.scroll_to(self.scroll.saturating_sub(by));
+            }
+            Action::NextTab | Action::PrevTab => {
+                let at = Tab::ALL.iter().position(|t| *t == self.tab).unwrap_or(0);
+                let by = if action == Action::NextTab { 1 } else { 2 };
+                self.set_tab(Tab::ALL[(at + by) % 3], fx);
+            }
+            Action::Next => self.next_match(true),
+            Action::Prev => self.next_match(false),
+            Action::Wrap => {
+                self.wrap = !self.wrap;
+                self.relayout(fx);
+                self.say(Tone::Info, if self.wrap { "wrapping lines" } else { "cutting long lines" });
+            }
+            Action::Zoom => {
+                self.zoom = !self.zoom;
+                if self.zoom {
+                    self.focus_preview(fx);
+                }
+                self.relayout(fx);
+                self.follow();
+            }
+            Action::Goto => {
+                let uri = self.at.uri();
+                self.overlay = Some(Overlay::Goto(Input::new(&uri)));
+            }
+            Action::Connections => {
+                self.overlay = Some(Overlay::Connections { input: Input::default(), cursor: 0 });
+                let conn = self.config.connection();
+                fx.push(Effect::Profiles { epoch: self.epoch, conn });
+            }
+            Action::FocusObjects => self.focus_objects(fx),
+            Action::FocusPreview => self.focus_preview(fx),
+            Action::NextPanel | Action::PrevPanel => match self.focus {
+                Focus::Objects => self.focus_preview(fx),
+                Focus::Preview => self.focus_objects(fx),
+            },
+            Action::Themes => {
+                self.overlay = Some(Overlay::Themes { cursor: self.theme, before: self.theme });
+            }
+            Action::Log => {
+                self.overlay = Some(Overlay::Log { cursor: self.log.len().saturating_sub(1) });
+            }
+            Action::Diagnostics => self.overlay = Some(Overlay::Diagnostics { scroll: 0 }),
+            Action::Cancel => {
+                fx.push(Effect::Cancel);
+                self.jobs.clear();
+                if matches!(self.overlay, Some(Overlay::Conflict { .. })) {
+                    self.overlay = None;
+                }
+                self.say(Tone::Info, "downloads cancelled; finished files are kept");
+            }
+            Action::Palette => {
+                self.overlay = Some(Overlay::Palette { input: Input::default(), cursor: 0 });
+            }
+            Action::Escape => self.escape(fx),
+            Action::Quit if self.jobs.is_empty() => self.quit = true,
+            Action::Quit => self.overlay = Some(Overlay::Quit),
+            Action::ForceQuit => self.quit = true,
+        }
+    }
+
+    fn set_tab(&mut self, tab: Tab, fx: &mut Vec<Effect>) {
+        self.tab = tab;
+        self.scroll = 0;
+        self.relayout(fx);
+    }
+
+    fn focus_preview(&mut self, fx: &mut Vec<Effect>) {
+        self.focus = Focus::Preview;
+        self.marks.clear();
+        self.anchor = None;
+        // Too narrow for the panel beside the list.
+        if self.areas().preview.width == 0 {
+            self.zoom = true;
+            self.relayout(fx);
+        }
+    }
+
+    fn focus_objects(&mut self, fx: &mut Vec<Effect>) {
+        self.focus = Focus::Objects;
+        if self.zoom {
+            self.zoom = false;
+            self.relayout(fx);
+        }
+    }
+
+    fn scroll_action(&mut self, action: Action, fx: &mut Vec<Effect>) -> bool {
+        let page = (self.areas().preview_rows() / 2).max(1);
+        match action {
+            Action::Down => self.scroll_to(self.scroll + 1),
+            Action::Up => self.scroll_to(self.scroll.saturating_sub(1)),
+            Action::HalfDown => self.scroll_to(self.scroll + page),
+            Action::HalfUp => self.scroll_to(self.scroll.saturating_sub(page)),
+            Action::Top => self.scroll_to(0),
+            Action::Bottom => self.scroll_to(usize::MAX),
+            Action::Parent => self.focus_objects(fx),
+            // Enter on a prefix still descends; on an object there is nothing further in.
+            Action::Open => return self.entry().is_none_or(|e| e.kind == Kind::Object),
+            _ => return false,
+        }
+        true
+    }
+
+    fn escape(&mut self, fx: &mut Vec<Effect>) {
+        if !self.search.text.is_empty() {
+            self.search = Input::default();
+            self.find();
+        } else if self.focus == Focus::Preview {
+            self.focus_objects(fx);
+        } else if self.anchor.is_some() {
+            self.anchor = None;
+        } else if !self.marks.is_empty() {
+            self.marks.clear();
+        } else if !self.filter.text.is_empty() {
+            self.filter = Input::default();
+            self.rearrange(fx);
+        }
+    }
+
+    /// Why an action would do nothing now.
+    pub fn unavailable(&self, action: Action) -> Option<&'static str> {
+        let objects = self.focus == Focus::Objects;
+        match action {
+            Action::Download | Action::Yank if self.selection().is_empty() => Some("nothing selected"),
+            Action::Mark | Action::Visual if !objects => Some("needs the objects panel: press 1"),
+            Action::Back if self.history.is_empty() => Some("no earlier location"),
+            Action::Parent if objects && self.at.is_root() => Some("already at the list of buckets"),
+            Action::Next | Action::Prev if self.matches.is_empty() => {
+                Some("no search matches: focus the preview and press /")
+            }
+            Action::Cancel if self.jobs.is_empty() => Some("no download is running"),
+            _ => None,
+        }
+    }
+
+    pub fn default_path(&self, targets: &[Target]) -> String {
+        let dir = self.config.get("download_dir");
+        let dir = match (dir, dir.ends_with('/')) {
+            ("", _) => match self.home.as_deref().and_then(|h| self.cwd.strip_prefix(h)) {
+                Some("") => "~/".into(),
+                Some(rest) if rest.starts_with('/') => format!("~{rest}/"),
+                _ => format!("{}/", self.cwd.trim_end_matches('/')),
+            },
+            (dir, true) => dir.to_owned(),
+            (dir, false) => format!("{dir}/"),
+        };
+        match targets {
+            [one] if one.kind == Kind::Object => dir + &one.file_name(),
+            [one] => dir + &one.file_name() + "/",
+            _ => dir,
+        }
+    }
+
+    /// Commands equivalent to the download, for the prompt and the log.
+    pub fn download_commands(&self, targets: &[Target], input: &str) -> Vec<String> {
+        let home = self.home.as_deref();
+        let path = match (input.trim().strip_prefix("~/"), home) {
+            (Some(rest), Some(home)) => format!("{home}/{rest}"),
+            _ => input.trim().to_owned(),
+        };
+        let lone = targets.len() == 1;
+        targets
+            .iter()
+            .map(|t| {
+                let dest = match (lone, t.kind) {
+                    (true, _) => path.clone(),
+                    (false, Kind::Object) => {
+                        format!("{}/{}", path.trim_end_matches('/'), t.file_name())
+                    }
+                    (false, _) => format!("{}/{}/", path.trim_end_matches('/'), t.file_name()),
+                };
+                let recursive = if t.kind == Kind::Object { "" } else { " --recursive" };
+                self.cli(&format!("s3 cp {} {}{recursive}", shell(&t.uri()), shell(&dest)))
+            })
+            .collect()
+    }
+
+    /// Best match first; without a query, recently used first, then table order.
+    pub fn palette_rows(&self, query: &str) -> Vec<&'static Spec> {
+        let recency = |s: &Spec| self.recent.iter().rev().position(|a| *a == s.action).unwrap_or(usize::MAX);
+        let mut rows: Vec<(i64, usize, &Spec)> = match Fuzzy::new(query) {
+            None => return SPECS.iter().collect(),
+            Some(fuzzy) => SPECS
+                .iter()
+                .filter_map(|s| {
+                    let named = fuzzy.find(s.name).map(|h| h.score + 40);
+                    let score =
+                        named.or_else(|| fuzzy.find(&format!("{} {}", s.name, s.help)).map(|h| h.score))?;
+                    Some((score, recency(s), s))
+                })
+                .collect(),
+        };
+        rows.sort_by_key(|(score, recent, _)| (std::cmp::Reverse(*score), *recent));
+        rows.into_iter().map(|r| r.2).collect()
+    }
+
+    pub fn connection_rows(&self, query: &str) -> Vec<Choice> {
+        let all = self
+            .config
+            .connections
+            .keys()
+            .map(|n| Choice::Connection(n.clone()))
+            .chain(self.profiles.iter().map(|n| Choice::Profile(n.clone())));
+        match Fuzzy::new(query) {
+            None => all.collect(),
+            Some(fuzzy) => all
+                .filter(|c| match c {
+                    Choice::Connection(n) | Choice::Profile(n) => fuzzy.find(n).is_some(),
+                })
+                .collect(),
+        }
+    }
+
+    fn overlay_key(&mut self, mut overlay: Overlay, key: Key, fx: &mut Vec<Effect>) {
+        let step = |cursor: usize, len: usize| match key {
+            Key::Down | Key::Tab => (cursor + 1).min(len.saturating_sub(1)),
+            Key::Up | Key::BackTab => cursor.saturating_sub(1),
+            Key::PageDown => (cursor + 10).min(len.saturating_sub(1)),
+            Key::PageUp => cursor.saturating_sub(10),
+            _ => cursor,
+        };
+        match &mut overlay {
+            Overlay::Palette { input, cursor } => match key {
+                Key::Esc => return,
+                Key::Enter => {
+                    let Some(spec) = self.palette_rows(&input.text).get(*cursor).copied() else {
+                        self.overlay = Some(overlay);
+                        return;
+                    };
+                    self.recent.retain(|a| *a != spec.action);
+                    self.recent.push(spec.action);
+                    // Esc from the palette already left it.
+                    if spec.action != Action::Escape {
+                        self.perform(spec.action, fx);
+                    }
+                    return;
+                }
+                _ if edit(input, key) => *cursor = 0,
+                _ => *cursor = step(*cursor, self.palette_rows(&input.text).len()),
+            },
+            Overlay::Themes { cursor, before } => {
+                match key {
+                    Key::Esc | Key::Char('q') => {
+                        self.theme = *before;
+                        return;
+                    }
+                    Key::Enter => {
+                        let name = self.themes[*cursor].0.clone();
+                        if let Some(path) = self.config.theme_file.clone() {
+                            fx.push(Effect::SaveTheme(path, name));
+                        }
+                        return;
+                    }
+                    Key::Char('j') => *cursor = (*cursor + 1).min(self.themes.len() - 1),
+                    Key::Char('k') => *cursor = cursor.saturating_sub(1),
+                    Key::Char('g') | Key::Home => *cursor = 0,
+                    Key::Char('G') | Key::End => *cursor = self.themes.len() - 1,
+                    _ => *cursor = step(*cursor, self.themes.len()),
+                }
+                self.theme = *cursor;
+            }
+            Overlay::Connections { input, cursor } => match key {
+                Key::Esc => return,
+                Key::Enter => {
+                    if let Some(choice) = self.connection_rows(&input.text).get(*cursor) {
+                        let conn = self.config.pick(choice);
+                        self.connect(conn, fx);
+                        return;
+                    }
+                }
+                _ if edit(input, key) => *cursor = 0,
+                _ => *cursor = step(*cursor, self.connection_rows(&input.text).len()),
+            },
+            Overlay::Goto(input) => match key {
+                Key::Esc => return,
+                Key::Enter => {
+                    let at = Location::parse(&input.text);
+                    self.go(at, fx);
+                    return;
+                }
+                _ => drop(edit(input, key)),
+            },
+            Overlay::Download { input, targets, error, hints } => match key {
+                Key::Esc => return,
+                Key::Tab => fx.push(Effect::Complete(input.text.clone())),
+                Key::Enter if input.text.trim().is_empty() => {
+                    *error = Some("type a path, or Esc to cancel".into());
+                }
+                Key::Enter => {
+                    let job = self.id();
+                    self.jobs.push(Job { id: job, phase: Phase::Planning });
+                    for command in self.download_commands(targets, &input.text) {
+                        self.record(Tone::Info, command);
+                    }
+                    fx.push(Effect::Plan {
+                        job,
+                        epoch: self.epoch,
+                        targets: targets.clone(),
+                        input: input.text.clone(),
+                    });
+                    self.marks.clear();
+                    self.anchor = None;
+                    return;
+                }
+                _ => {
+                    edit(input, key);
+                    *error = None;
+                    hints.clear();
+                }
+            },
+            Overlay::Conflict { job, plan, cursor } => {
+                let choice = match key {
+                    Key::Esc => Some(0),
+                    Key::Enter => Some(*cursor),
+                    Key::Char('j' | 'l') | Key::Right => {
+                        *cursor = (*cursor + 1).min(2);
+                        None
+                    }
+                    Key::Char('k' | 'h') | Key::Left => {
+                        *cursor = cursor.saturating_sub(1);
+                        None
+                    }
+                    _ => {
+                        *cursor = step(*cursor, 3);
+                        None
+                    }
+                };
+                match choice {
+                    Some(0) => {
+                        self.close(*job);
+                        fx.push(Effect::Forget { job: *job });
+                        self.say(Tone::Info, "download cancelled");
+                        return;
+                    }
+                    Some(n) => {
+                        self.launch(*job, plan.clone(), n == 2, fx);
+                        return;
+                    }
+                    None => {}
+                }
+            }
+            Overlay::Quit => match key {
+                Key::Char('y') => {
+                    self.quit = true;
+                    return;
+                }
+                Key::Esc | Key::Enter | Key::Char('n' | 'q') => return,
+                _ => {}
+            },
+            Overlay::Log { cursor } if key == Key::Char('y') => {
+                if let Some((_, text)) = self.log.get(*cursor) {
+                    fx.push(Effect::Yank(text.clone()));
+                    self.say(Tone::Success, "copied the line");
+                }
+            }
+            Overlay::Log { cursor: scroll } | Overlay::Diagnostics { scroll } => {
+                *scroll = match key {
+                    Key::Esc | Key::Enter | Key::Char('q') => return,
+                    Key::Char('g') | Key::Home => 0,
+                    Key::Char('G') | Key::End => usize::MAX,
+                    Key::Char('j') | Key::Down => scroll.saturating_add(1),
+                    Key::Char('k') | Key::Up => scroll.saturating_sub(1),
+                    Key::PageDown | Key::Ctrl('d') => scroll.saturating_add(10),
+                    Key::PageUp | Key::Ctrl('u') => scroll.saturating_sub(10),
+                    _ => *scroll,
+                };
+            }
+        }
+        self.overlay = Some(overlay);
+        self.clamp_overlay();
+    }
+
+    /// Scrolling up from a stored end must move at once.
+    fn clamp_overlay(&mut self) {
+        let (log, notes) = (self.log.len(), self.diagnostics.len());
+        match &mut self.overlay {
+            Some(Overlay::Log { cursor }) => *cursor = (*cursor).min(log.saturating_sub(1)),
+            Some(Overlay::Diagnostics { scroll }) => *scroll = (*scroll).min(notes.saturating_sub(1)),
+            _ => {}
+        }
+    }
+
+    fn launch(&mut self, id: u64, plan: Plan, overwrite: bool, fx: &mut Vec<Effect>) {
+        let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) else {
+            return;
+        };
+        job.phase = Phase::Running {
+            done: 0,
+            files: plan.items.len(),
+            skipped: 0,
+            bytes: 0,
+            total: plan.bytes,
+            errors: 0,
+            rejected: plan.rejected.len(),
+        };
+        let concurrency = self.config.int("download_concurrency") as usize;
+        fx.push(Effect::Download { job: id, plan, overwrite, concurrency });
+    }
+
+    fn planned(&mut self, id: u64, result: Result<Plan, Failure>, fx: &mut Vec<Effect>) {
+        if !self.jobs.iter().any(|j| j.id == id) {
+            return;
+        }
+        let plan = match result {
+            Ok(plan) => plan,
+            Err(e) => {
+                self.close(id);
+                fx.push(Effect::Forget { job: id });
+                self.say(Tone::Error, format!("download failed: {}", e.message));
+                return;
+            }
+        };
+        for key in &plan.rejected {
+            self.record(Tone::Error, format!("not downloaded, no safe local path: {}", text::clean(key)));
+        }
+        if plan.items.is_empty() {
+            self.close(id);
+            fx.push(Effect::Forget { job: id });
+            let why = if plan.rejected.is_empty() {
+                "nothing to download"
+            } else {
+                "no key has a safe local path; L: command log"
+            };
+            self.say(Tone::Error, why);
+        } else if plan.conflicts > 0 {
+            // A prompt the user is in is not taken from them; its keys would answer this one.
+            if self.overlay.is_some() || self.filtering || self.searching {
+                self.close(id);
+                fx.push(Effect::Forget { job: id });
+                let n = plan.conflicts;
+                self.say(Tone::Error, format!("download stopped: {n} files exist; start it again to choose"));
+            } else {
+                self.overlay = Some(Overlay::Conflict { job: id, plan, cursor: 0 });
+            }
+        } else {
+            self.launch(id, plan, false, fx);
+        }
+    }
+
+    fn text_input(&mut self, key: Key, fx: &mut Vec<Effect>) {
+        if self.searching {
+            match key {
+                Key::Esc => {
+                    self.searching = false;
+                    self.search = Input::default();
+                    self.find();
+                }
+                Key::Enter => self.searching = false,
+                _ => {
+                    if edit(&mut self.search, key) {
+                        self.find();
+                        if let Some(line) = self.matches.first() {
+                            self.scroll_to(*line);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        match key {
+            Key::Esc => {
+                self.filtering = false;
+                self.filter = Input::default();
+                self.rearrange(fx);
+            }
+            Key::Enter => self.filtering = false,
+            Key::Down => self.step(self.cursor + 1, fx),
+            Key::Up => self.step(self.cursor.saturating_sub(1), fx),
+            _ => {
+                if edit(&mut self.filter, key) {
+                    self.rearrange(fx);
+                }
+            }
+        }
+    }
+
+    fn key(&mut self, key: Key, fx: &mut Vec<Effect>) {
+        if key == Key::Ctrl('c') {
+            self.quit = true;
+            return;
+        }
+        if let Some(overlay) = self.overlay.take() {
+            self.overlay_key(overlay, key, fx);
+            return;
+        }
+        let typing = self.filtering || self.searching;
+        let chord = matches!(key, Key::Ctrl(c) if !EDITING.contains(&c));
+        if typing && !chord {
+            self.text_input(key, fx);
+            return;
+        }
+        if let Some(action) = self.keymap.action(key) {
+            if typing {
+                self.filtering = false;
+                self.searching = false;
+            }
+            self.perform(action, fx);
+        }
+    }
+
+    fn paste(&mut self, text: &str, fx: &mut Vec<Effect>) {
+        match &mut self.overlay {
+            Some(Overlay::Goto(input)) => input.insert(text.trim()),
+            Some(Overlay::Download { input, .. }) => input.insert(text.trim()),
+            Some(Overlay::Palette { input, cursor } | Overlay::Connections { input, cursor }) => {
+                input.insert(text);
+                *cursor = 0;
+            }
+            Some(_) => {}
+            None if self.searching => {
+                self.search.insert(text);
+                self.find();
+            }
+            None if self.filtering => {
+                self.filter.insert(text);
+                self.rearrange(fx);
+            }
+            None => {}
+        }
+    }
+
+    fn mouse(&mut self, kind: &Mouse, x: u16, y: u16, fx: &mut Vec<Effect>) {
+        let areas = self.areas();
+        if let Some(overlay) = self.overlay.take() {
+            let area = areas.overlay(self.size.0, self.size.1);
+            match kind {
+                Mouse::ScrollDown => self.overlay_key(overlay, Key::Down, fx),
+                Mouse::ScrollUp => self.overlay_key(overlay, Key::Up, fx),
+                _ if !layout::within(area, x, y) => self.overlay_key(overlay, Key::Esc, fx),
+                _ => self.overlay_click(overlay, area, y, fx),
+            }
+            return;
+        }
+        let objects = layout::within(areas.objects, x, y);
+        let preview = layout::within(areas.preview, x, y);
+        match kind {
+            Mouse::ScrollDown if preview => self.scroll_to(self.scroll + 3),
+            Mouse::ScrollUp if preview => self.scroll_to(self.scroll.saturating_sub(3)),
+            Mouse::ScrollDown if objects => self.step(self.cursor + 3, fx),
+            Mouse::ScrollUp if objects => self.step(self.cursor.saturating_sub(3), fx),
+            Mouse::ScrollDown | Mouse::ScrollUp => {}
+            Mouse::Click | Mouse::Double if objects => {
+                self.focus_objects(fx);
+                let row = self.offset + usize::from(y.saturating_sub(areas.objects.y + 1));
+                if y > areas.objects.y && row < self.visible.len() && y + 1 < areas.objects.bottom() {
+                    self.step(row, fx);
+                    if matches!(kind, Mouse::Double) {
+                        self.perform(Action::Open, fx);
+                    }
+                }
+            }
+            Mouse::Click | Mouse::Double if preview => {
+                let tab = (y == areas.preview.y)
+                    .then(|| layout::tab_at(usize::from(x - areas.preview.x)))
+                    .flatten();
+                self.focus_preview(fx);
+                if let Some(tab) = tab {
+                    self.set_tab(tab, fx);
+                }
+            }
+            Mouse::Click | Mouse::Double if layout::within(areas.parent, x, y) => {
+                self.perform(Action::Parent, fx);
+            }
+            Mouse::Click | Mouse::Double if y == areas.bar.y => {
+                if let Some(action) = self.bar_at(usize::from(x)) {
+                    self.perform(action, fx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// List overlays draw one input row, then rows from `overlay_offset`.
+    fn overlay_click(
+        &mut self,
+        mut overlay: Overlay,
+        area: ratatui::layout::Rect,
+        y: u16,
+        fx: &mut Vec<Effect>,
+    ) {
+        let Some(row) = y.checked_sub(area.y + 1).map(usize::from) else {
+            self.overlay = Some(overlay);
+            return;
+        };
+        let rows = usize::from(area.height.saturating_sub(2));
+        let picked = match &mut overlay {
+            Overlay::Palette { input, cursor } => {
+                let len = self.palette_rows(&input.text).len();
+                pick(cursor, row.checked_sub(1), rows.saturating_sub(1), len)
+            }
+            Overlay::Connections { input, cursor } => {
+                let len = self.connection_rows(&input.text).len();
+                pick(cursor, row.checked_sub(1), rows.saturating_sub(1), len)
+            }
+            Overlay::Themes { cursor, .. } => pick(cursor, Some(row), rows, self.themes.len()),
+            Overlay::Conflict { cursor, .. } => pick(cursor, row.checked_sub(4), 3, 3),
+            _ => false,
+        };
+        if picked {
+            if let Overlay::Themes { cursor, .. } = &overlay {
+                self.theme = *cursor;
+            }
+            self.overlay_key(overlay, Key::Enter, fx);
+        } else {
+            self.overlay = Some(overlay);
+        }
+    }
+
+    pub fn bar(&self) -> Vec<(String, &'static str, Action)> {
+        let mut actions = vec![];
+        if self.focus == Focus::Preview {
+            actions.extend([Action::Filter]);
+            if !self.matches.is_empty() {
+                actions.extend([Action::Next, Action::Prev]);
+            }
+            actions.extend([Action::NextTab, Action::Wrap, Action::Zoom, Action::Download]);
+        } else if self.entry().is_some() {
+            actions.extend([Action::Download, Action::Yank, Action::Mark, Action::Visual]);
+            actions.extend([Action::Sort, Action::NextTab]);
+        }
+        if !self.jobs.is_empty() {
+            actions.insert(0, Action::Cancel);
+        }
+        if self.focus == Focus::Objects {
+            actions.extend([Action::Refresh, Action::Goto, Action::Connections]);
+        }
+        let mut bar: Vec<_> =
+            actions.into_iter().map(|a| (self.keymap.label(a).to_owned(), spec_of(a).name, a)).collect();
+        let stuck = !self.marks.is_empty() || self.anchor.is_some() || !self.filter.text.is_empty();
+        if stuck || self.focus == Focus::Preview {
+            bar.insert(0, ("esc".into(), spec_of(Action::Escape).name, Action::Escape));
+        }
+        bar
+    }
+
+    /// Entries that fit, then the palette's at the end.
+    pub fn bar_shown(&self) -> Vec<(String, &'static str, Action)> {
+        let palette = ("?".to_owned(), spec_of(Action::Palette).name, Action::Palette);
+        let len = |e: &(String, &'static str, Action)| e.0.len() + e.1.len() + 4;
+        let mut room = usize::from(self.size.0).saturating_sub(len(&palette));
+        let mut out: Vec<_> = self
+            .bar()
+            .into_iter()
+            .take_while(|e| {
+                let fits = len(e) <= room;
+                room = room.saturating_sub(len(e));
+                fits
+            })
+            .collect();
+        out.push(palette);
+        out
+    }
+
+    fn bar_at(&self, x: usize) -> Option<Action> {
+        let mut at = 0;
+        for (key, name, action) in self.bar_shown() {
+            let end = at + key.len() + name.len() + 4;
+            if (at..end).contains(&x) {
+                return Some(action);
+            }
+            at = end;
+        }
+        None
+    }
+
+    pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
+        let mut fx = vec![];
+        match msg {
+            Msg::Key(key) => self.key(key, &mut fx),
+            Msg::Paste(text) => self.paste(&text, &mut fx),
+            Msg::Mouse(kind, x, y) => self.mouse(&kind, x, y, &mut fx),
+            Msg::Resize(w, h) => {
+                self.size = (w, h);
+                self.follow();
+                self.relayout(&mut fx);
+                self.clamp_overlay();
+            }
+            Msg::Tick => {
+                self.ticks += 1;
+                if let Some(toast) = &mut self.toast {
+                    toast.ticks = toast.ticks.saturating_sub(1);
+                    if toast.ticks == 0 {
+                        self.toast = None;
+                    }
+                }
+            }
+            Msg::HoverDue(n) if n == self.hover => self.hover_due(&mut fx),
+            Msg::Listed { epoch, at, request, result } if epoch == self.epoch => {
+                self.listed(at, request, result, &mut fx);
+            }
+            Msg::Previewed { epoch, request, result } if epoch == self.epoch => {
+                if self.preview.as_ref().is_some_and(|p| p.request == request) {
+                    let shown = match result {
+                        Ok((head, doc)) => Shown::Ready { doc: Arc::new(doc), head },
+                        Err(e) => {
+                            self.record(Tone::Error, e.message.clone());
+                            Shown::Failed(e)
+                        }
+                    };
+                    self.show(shown, &mut fx);
+                }
+            }
+            Msg::Rendered { epoch, request, doc } if epoch == self.epoch => {
+                if let Some(Preview { request: r, shown: Shown::Ready { head, .. }, .. }) = &self.preview
+                    && *r == request
+                {
+                    let head = head.clone();
+                    self.show(Shown::Ready { doc: Arc::new(doc), head }, &mut fx);
+                }
+            }
+            Msg::Planned { job, result } => self.planned(job, result, &mut fx),
+            Msg::Progress { job, bytes: more } => {
+                if let Some(Phase::Running { bytes, .. }) = self.phase(job) {
+                    *bytes += more;
+                }
+            }
+            Msg::FileDone { job, outcome } => {
+                if let Some(Phase::Running { done, skipped, errors, .. }) = self.phase(job) {
+                    *done += 1;
+                    match &outcome {
+                        Ok(true) => {}
+                        Ok(false) => *skipped += 1,
+                        Err(_) => *errors += 1,
+                    }
+                    if let Err(e) = outcome {
+                        self.record(Tone::Error, e.message);
+                    }
+                }
+            }
+            Msg::JobDone { job } => self.job_done(job),
+            Msg::Profiles { epoch, names } if epoch == self.epoch => self.profiles = names,
+            Msg::Completed { input: asked, matches } => self.completed(&asked, matches),
+            Msg::Note(tone, text) => self.say(tone, text),
+            _ => {}
+        }
+        fx
+    }
+
+    fn phase(&mut self, job: u64) -> Option<&mut Phase> {
+        self.jobs.iter_mut().find(|j| j.id == job).map(|j| &mut j.phase)
+    }
+
+    fn job_done(&mut self, id: u64) {
+        let Some(Phase::Running { done, skipped, errors, bytes, rejected, .. }) = self.phase(id).cloned()
+        else {
+            return;
+        };
+        self.close(id);
+        let saved = done - skipped - errors;
+        let mut text =
+            format!("downloaded {saved} file{} ({})", if saved == 1 { "" } else { "s" }, text::size(bytes));
+        if skipped > 0 {
+            text += &format!(", skipped {skipped}");
+        }
+        if rejected > 0 {
+            text += &format!(", {rejected} without a safe local path");
+        }
+        if errors > 0 {
+            text += &format!(", {errors} failed");
+        }
+        if errors + rejected > 0 {
+            text += "; L: command log";
+            self.say(Tone::Error, text);
+        } else {
+            self.say(Tone::Success, text);
+        }
+    }
+
+    fn listed(&mut self, at: Location, request: u64, result: Result<Page, Failure>, fx: &mut Vec<Effect>) {
+        let here = at == self.at;
+        let key = if here { self.entry().map(|e| e.key.clone()) } else { None };
+        let Some(listing) = self.listings.get_mut(&at).filter(|l| l.request == request) else {
+            return;
+        };
+        listing.loading = false;
+        let first = !listing.loaded;
+        listing.loaded = true;
+        match result {
+            Ok(page) => {
+                listing.entries.extend(page.entries);
+                listing.next = page.next;
+            }
+            Err(e) => {
+                listing.error = Some(e.clone());
+                self.record(Tone::Error, e.message);
+            }
+        }
+        if here {
+            let saved = self.views.get(&at).map(|v| v.cursor.clone());
+            let key = if first { saved.or(key) } else { key };
+            self.arrange(key.as_deref());
+            self.more(fx);
+            self.hovered(fx);
+        }
+    }
+
+    fn completed(&mut self, asked: &str, matches: Vec<String>) {
+        let Some(Overlay::Download { input, hints, .. }) = &mut self.overlay else {
+            return;
+        };
+        if input.text != asked {
+            return;
+        }
+        if let Some(first) = matches.first() {
+            let common = matches.iter().fold(first.clone(), |held, m| {
+                let mut n = held.bytes().zip(m.bytes()).take_while(|(a, b)| a == b).count();
+                while !held.is_char_boundary(n) {
+                    n -= 1;
+                }
+                held[..n].to_owned()
+            });
+            if common.len() > input.text.len() {
+                *input = Input::new(&common);
+            }
+        }
+        *hints = if matches.len() > 1 { matches } else { vec![] };
+    }
+}
+
+/// Chords a text field uses itself.
+const EDITING: &[char] = &['u', 'w'];
+
+/// True when the text changed.
+fn edit(input: &mut Input, key: Key) -> bool {
+    let before = input.text.len();
+    match key {
+        Key::Char(c) => input.insert(c.encode_utf8(&mut [0; 4])),
+        Key::Backspace => input.backspace(),
+        Key::Delete => input.delete(),
+        Key::Left => input.left(),
+        Key::Right => input.right(),
+        Key::Home => input.home(),
+        Key::End => input.end(),
+        Key::Ctrl('u') => input.clear_left(),
+        Key::Ctrl('w') => input.delete_word(),
+        _ => {}
+    }
+    input.text.len() != before
+}
+
+pub fn overlay_offset(cursor: usize, rows: usize) -> usize {
+    (cursor + 1).saturating_sub(rows.max(1))
+}
+
+fn pick(cursor: &mut usize, row: Option<usize>, rows: usize, len: usize) -> bool {
+    let hit = row.filter(|r| *r < rows).map(|r| r + overlay_offset(*cursor, rows)).filter(|r| *r < len);
+    if let Some(hit) = hit {
+        *cursor = hit;
+    }
+    hit.is_some()
+}

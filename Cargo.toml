@@ -1,0 +1,58 @@
+[package]
+name = "s3ek"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+publish = false
+license = "0BSD"
+description = "A yazi-like terminal explorer for S3"
+
+[dependencies]
+anyhow = "1"
+aws-config = { version = "1.13", default-features = false, features = ["rt-tokio", "default-https-client", "sso", "credentials-process", "behavior-version-latest"] }
+aws-credential-types = "1"
+aws-runtime = "1"
+aws-sdk-s3 = { version = "1.163", default-features = false, features = ["rt-tokio", "sigv4a", "default-https-client", "behavior-version-latest"] }
+aws-smithy-http-client = { version = "1.5", features = ["rustls-aws-lc"] }
+aws-smithy-runtime-api = "1"
+aws-smithy-types = "1"
+aws-types = "1"
+clap = { version = "4", features = ["derive", "string"] }
+crossterm = { version = "0.29", features = ["osc52"] }
+csv = "1.4"
+flate2 = "1.1"
+futures = "0.3"
+html2text = "0.17"
+pulldown-cmark = { version = "0.13", default-features = false }
+ratatui = "0.30.2"
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+syntect = { version = "5.3", default-features = false, features = ["parsing", "default-syntaxes", "regex-fancy"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+toml = "1.1"
+toml_edit = "0.25"
+unicode-segmentation = "1"
+unicode-width = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[features]
+integration = []
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = true
+
+# Grammars are unusably slow unoptimised.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false

@@ -1,0 +1,44 @@
+min_version = "2025.1.0"
+
+[tools]
+rust = { version = "1.99.0", profile = "default" }
+uv = "0.9.28"
+"aqua:EmbarkStudios/cargo-deny" = "0.20.2"
+
+[tasks.build]
+run = "cargo build"
+
+[tasks.run]
+description = "Run s3ek against the fixture (requires `mise run s3:up`)"
+run = "cargo run -- --config fixture/config.toml"
+
+[tasks.install]
+description = "Install the release binary into ~/.cargo/bin"
+run = "cargo install --path . --locked"
+
+[tasks.fmt]
+run = "cargo fmt"
+
+[tasks.check]
+description = "Formatting and clippy with warnings denied, licences and advisories"
+run = [
+    "cargo fmt -- --check",
+    "cargo clippy --all-targets --all-features -- -D warnings",
+    "cargo deny check",
+]
+
+[tasks.test]
+description = "Fast tests"
+run = "cargo test"
+
+[tasks."test:it"]
+description = "Integration tests (requires `mise run s3:up`)"
+run = "cargo test --features integration --test s3"
+
+[tasks.ci]
+description = "Everything that gates completion"
+depends = ["check", "test"]
+
+[tasks."s3:up"]
+description = "Serve a seeded mock S3 on 127.0.0.1:5055 until interrupted"
+run = "uv run --no-project --with 'moto[server]==5.1.22' --with 'boto3==1.42.0' python fixture/serve.py"

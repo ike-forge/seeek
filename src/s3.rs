@@ -1,0 +1,590 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use aws_config::environment::EnvironmentVariableRegionProvider;
+use aws_config::meta::region::RegionProviderChain;
+use aws_config::profile::{ProfileFileCredentialsProvider, ProfileFileRegionProvider};
+use aws_config::retry::RetryConfig;
+use aws_config::timeout::TimeoutConfig;
+use aws_config::{BehaviorVersion, Region, SdkConfig};
+use aws_credential_types::Credentials as Keys;
+use aws_runtime::env_config::file::{EnvConfigFileKind as ProfileFileKind, EnvConfigFiles as ProfileFiles};
+use aws_sdk_s3::Client;
+use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
+use aws_sdk_s3::types::RequestPayer;
+use aws_smithy_http_client::tls;
+use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
+use aws_types::os_shim_internal::{Env, Fs};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::OnceCell;
+
+use crate::config::{Connection, Credentials};
+use crate::location::{Location, expand, relative_path};
+use crate::text;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    Bucket,
+    Prefix,
+    Object,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub kind: Kind,
+    /// Full key or prefix; the name, for a bucket.
+    pub key: String,
+    /// Relative to the listing, made safe to draw.
+    pub name: String,
+    pub size: u64,
+    pub modified: Option<i64>,
+    pub class: String,
+    pub etag: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Page {
+    pub entries: Vec<Entry>,
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Failure {
+    pub code: String,
+    pub message: String,
+}
+
+impl Failure {
+    fn new(message: impl Into<String>) -> Self {
+        Self { code: String::new(), message: text::clean(&message.into()) }
+    }
+
+    pub fn denied(&self) -> bool {
+        self.code.contains("AccessDenied") || self.code == "403" || self.code == "Forbidden"
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Head {
+    pub bytes: Vec<u8>,
+    pub total: u64,
+    pub content_type: String,
+    pub encoding: String,
+    pub metadata: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub kind: Kind,
+    pub bucket: String,
+    pub key: String,
+    pub size: u64,
+}
+
+impl Target {
+    pub fn uri(&self) -> String {
+        match self.kind {
+            Kind::Bucket => format!("s3://{}/", self.bucket),
+            Kind::Prefix | Kind::Object => format!("s3://{}/{}", self.bucket, self.key),
+        }
+    }
+
+    /// The last path segment, without the delimiter; may be unusable as a file name.
+    pub fn base(&self) -> &str {
+        match self.kind {
+            Kind::Bucket => &self.bucket,
+            Kind::Prefix | Kind::Object => {
+                let key = self.key.strip_suffix('/').unwrap_or(&self.key);
+                key.rsplit('/').next().unwrap_or(key)
+            }
+        }
+    }
+
+    pub fn file_name(&self) -> String {
+        relative_path(self.base()).map_or_else(|| "download".into(), |p| p.to_string_lossy().into_owned())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub bucket: String,
+    pub key: String,
+    pub size: u64,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Plan {
+    pub items: Vec<Item>,
+    pub conflicts: usize,
+    pub bytes: u64,
+    /// Keys without a faithful local path.
+    pub rejected: Vec<String>,
+    pub dest: PathBuf,
+}
+
+pub struct Store {
+    conn: Connection,
+    home: Option<PathBuf>,
+    base: OnceCell<Result<SdkConfig, Failure>>,
+    clients: Mutex<HashMap<String, Client>>,
+    regions: Mutex<HashMap<String, String>>,
+}
+
+impl Store {
+    pub fn new(conn: Connection, home: Option<PathBuf>) -> Arc<Self> {
+        Arc::new(Self {
+            conn,
+            home,
+            base: OnceCell::new(),
+            clients: Mutex::default(),
+            regions: Mutex::default(),
+        })
+    }
+
+    async fn client(&self, bucket: &str) -> Result<Client, Failure> {
+        let base = self.base.get_or_init(|| sdk_config(&self.conn, self.home.as_deref())).await;
+        let base = base.as_ref().map_err(Clone::clone)?;
+        let region = lock(&self.regions).get(bucket).cloned().unwrap_or_default();
+        let mut clients = lock(&self.clients);
+        if let Some(client) = clients.get(&region) {
+            return Ok(client.clone());
+        }
+        let mut builder = aws_sdk_s3::config::Builder::from(base).force_path_style(self.conn.path_style);
+        if self.conn.accelerate {
+            builder = builder.accelerate(true);
+        }
+        if !region.is_empty() {
+            builder = builder.region(Region::new(region.clone()));
+        }
+        let client = Client::from_conf(builder.build());
+        clients.insert(region, client.clone());
+        Ok(client)
+    }
+
+    /// True when the response named another region, which is then used for the bucket.
+    fn redirected<E>(&self, bucket: &str, error: &SdkError<E, HttpResponse>) -> bool {
+        let Some(region) = error.raw_response().and_then(|r| r.headers().get("x-amz-bucket-region")) else {
+            return false;
+        };
+        if bucket.is_empty() || !self.conn.endpoint.is_empty() {
+            return false;
+        }
+        lock(&self.regions).insert(bucket.to_owned(), region.to_owned()).as_deref() != Some(region)
+    }
+
+    fn payer(&self) -> Option<RequestPayer> {
+        self.conn.request_payer.then_some(RequestPayer::Requester)
+    }
+
+    pub async fn list(&self, at: &Location, token: Option<String>) -> Result<Page, Failure> {
+        if at.is_root() {
+            return self.buckets(token).await;
+        }
+        loop {
+            let sent = self
+                .client(&at.bucket)
+                .await?
+                .list_objects_v2()
+                .bucket(&at.bucket)
+                .prefix(&at.prefix)
+                .delimiter("/")
+                .set_continuation_token(token.clone())
+                .set_request_payer(self.payer())
+                .send()
+                .await;
+            let out = match sent {
+                Ok(out) => out,
+                Err(e) if self.redirected(&at.bucket, &e) => continue,
+                Err(e) => return Err(describe(&e)),
+            };
+            let name = |key: &str| text::clean(key.strip_prefix(&at.prefix).unwrap_or(key));
+            let mut entries = Vec::new();
+            for p in out.common_prefixes() {
+                let key = p.prefix().unwrap_or_default();
+                entries.push(Entry {
+                    kind: Kind::Prefix,
+                    key: key.into(),
+                    name: name(key),
+                    size: 0,
+                    modified: None,
+                    class: String::new(),
+                    etag: String::new(),
+                });
+            }
+            // The zero-byte "directory" object is the listing itself.
+            for o in out.contents().iter().filter(|o| o.key() != Some(&at.prefix)) {
+                let key = o.key().unwrap_or_default();
+                entries.push(Entry {
+                    kind: Kind::Object,
+                    key: key.into(),
+                    name: name(key),
+                    size: unsigned(o.size()),
+                    modified: o.last_modified().map(|t| t.secs()),
+                    class: o.storage_class().map(|c| c.as_str().to_owned()).unwrap_or_default(),
+                    etag: o.e_tag().unwrap_or_default().into(),
+                });
+            }
+            let next = out.next_continuation_token().filter(|_| out.is_truncated() == Some(true));
+            return Ok(Page { entries, next: next.map(str::to_owned) });
+        }
+    }
+
+    async fn buckets(&self, token: Option<String>) -> Result<Page, Failure> {
+        let out = self
+            .client("")
+            .await?
+            .list_buckets()
+            .set_continuation_token(token)
+            .send()
+            .await
+            .map_err(|e| describe(&e))?;
+        let mut entries: Vec<Entry> = out
+            .buckets()
+            .iter()
+            .map(|b| Entry {
+                kind: Kind::Bucket,
+                key: b.name().unwrap_or_default().into(),
+                name: text::clean(b.name().unwrap_or_default()),
+                size: 0,
+                modified: b.creation_date().map(|t| t.secs()),
+                class: String::new(),
+                etag: String::new(),
+            })
+            .collect();
+        // Some servers return them in creation order.
+        entries.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(Page { entries, next: out.continuation_token().filter(|t| !t.is_empty()).map(str::to_owned) })
+    }
+
+    /// The first `limit` bytes.
+    pub async fn head(&self, bucket: &str, key: &str, size: u64, limit: u64) -> Result<Head, Failure> {
+        loop {
+            // A range on an empty object is a 416.
+            let range = (size > 0).then(|| format!("bytes=0-{}", limit.saturating_sub(1)));
+            let sent = self
+                .client(bucket)
+                .await?
+                .get_object()
+                .bucket(bucket)
+                .key(key)
+                .set_range(range)
+                .set_request_payer(self.payer())
+                .send()
+                .await;
+            let mut out = match sent {
+                Ok(out) => out,
+                Err(e) if self.redirected(bucket, &e) => continue,
+                Err(e) => return Err(describe(&e)),
+            };
+            let mut bytes = Vec::new();
+            // A server may ignore the range.
+            while (bytes.len() as u64) < limit {
+                match out.body.next().await {
+                    Some(chunk) => bytes.extend_from_slice(&chunk.map_err(|e| Failure::new(e.to_string()))?),
+                    None => break,
+                }
+            }
+            bytes.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+            let total = out
+                .content_range()
+                .and_then(|r| r.rsplit('/').next()?.parse().ok())
+                .unwrap_or_else(|| unsigned(out.content_length()));
+            let mut metadata: Vec<(String, String)> =
+                out.metadata().into_iter().flatten().map(|(k, v)| (k.clone(), v.clone())).collect();
+            metadata.sort();
+            if let Some(v) = out.version_id() {
+                metadata.push(("version id".into(), v.into()));
+            }
+            return Ok(Head {
+                bytes,
+                total,
+                content_type: out.content_type().unwrap_or_default().into(),
+                encoding: out.content_encoding().unwrap_or_default().into(),
+                metadata,
+            });
+        }
+    }
+
+    /// Every object below a prefix.
+    async fn walk(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        mut found: impl FnMut(&str, u64),
+    ) -> Result<(), Failure> {
+        let mut token = None;
+        loop {
+            let sent = self
+                .client(bucket)
+                .await?
+                .list_objects_v2()
+                .bucket(bucket)
+                .prefix(prefix)
+                .set_continuation_token(token.clone())
+                .set_request_payer(self.payer())
+                .send()
+                .await;
+            let out = match sent {
+                Ok(out) => out,
+                Err(e) if self.redirected(bucket, &e) => continue,
+                Err(e) => return Err(describe(&e)),
+            };
+            for o in out.contents() {
+                found(o.key().unwrap_or_default(), unsigned(o.size()));
+            }
+            token = out.next_continuation_token().map(str::to_owned);
+            if out.is_truncated() != Some(true) || token.is_none() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// A lone object is written to `input` itself unless that names a directory;
+    /// a lone prefix's contents go into it; several targets each go below it.
+    pub async fn plan(&self, targets: &[Target], input: &str, cwd: &Path) -> Result<Plan, Failure> {
+        let dest = expand(input, self.home.as_deref(), cwd);
+        let mut plan = Plan { dest: dest.clone(), ..Plan::default() };
+        let lone = targets.len() == 1;
+        for target in targets {
+            if target.kind == Kind::Object {
+                let path = if lone && !input.trim_end().ends_with('/') && !dest.is_dir() {
+                    Some(dest.clone())
+                } else if lone {
+                    Some(dest.join(target.file_name()))
+                } else {
+                    relative_path(target.base()).map(|p| dest.join(p))
+                };
+                // `base` drops the slash of a key that only looks like a directory.
+                match path.filter(|_| lone || !target.key.ends_with('/')) {
+                    Some(path) => plan.items.push(Item {
+                        bucket: target.bucket.clone(),
+                        key: target.key.clone(),
+                        size: target.size,
+                        path,
+                    }),
+                    None => plan.rejected.push(target.key.clone()),
+                }
+                continue;
+            }
+            let root =
+                if lone { Some(dest.clone()) } else { relative_path(target.base()).map(|p| dest.join(p)) };
+            let Some(root) = root else {
+                plan.rejected.push(target.key.clone());
+                continue;
+            };
+            let prefix = if target.kind == Kind::Bucket { "" } else { target.key.as_str() };
+            let Plan { items, rejected, .. } = &mut plan;
+            self.walk(&target.bucket, prefix, |key, size| {
+                let rest = key.strip_prefix(prefix).unwrap_or(key);
+                match relative_path(rest) {
+                    Some(rel) => items.push(Item {
+                        bucket: target.bucket.clone(),
+                        key: key.to_owned(),
+                        size,
+                        path: root.join(rel),
+                    }),
+                    // Directory markers.
+                    None if size == 0 && (rest.is_empty() || rest.ends_with('/')) => {}
+                    None => rejected.push(key.to_owned()),
+                }
+            })
+            .await?;
+        }
+        plan.conflicts = plan.items.iter().filter(|i| i.path.symlink_metadata().is_ok()).count();
+        plan.bytes = plan.items.iter().map(|i| i.size).sum();
+        Ok(plan)
+    }
+
+    /// Through a temporary sibling, so an interrupted download never looks complete.
+    /// `false` when the file exists and `overwrite` is off.
+    pub async fn download(
+        &self,
+        item: &Item,
+        overwrite: bool,
+        tag: &str,
+        mut progress: impl FnMut(u64),
+    ) -> Result<bool, Failure> {
+        let io = |e: std::io::Error| Failure::new(format!("{}: {e}", item.path.display()));
+        if !overwrite && item.path.symlink_metadata().is_ok() {
+            return Ok(false);
+        }
+        if item.path.is_dir() {
+            return Err(Failure::new(format!("{} is a directory", item.path.display())));
+        }
+        let dir = item.path.parent().unwrap_or(Path::new("."));
+        tokio::fs::create_dir_all(dir).await.map_err(io)?;
+        let part = Part(dir.join(format!(".s3ek-{}-{tag}.part", std::process::id())));
+        let mut body = loop {
+            let sent = self
+                .client(&item.bucket)
+                .await?
+                .get_object()
+                .bucket(&item.bucket)
+                .key(&item.key)
+                .set_request_payer(self.payer())
+                .send()
+                .await;
+            match sent {
+                Ok(out) => break out,
+                Err(e) if self.redirected(&item.bucket, &e) => {}
+                Err(e) => return Err(describe(&e)),
+            }
+        };
+        let expected = body.content_length();
+        let mut written = 0u64;
+        let mut file =
+            tokio::fs::OpenOptions::new().write(true).create_new(true).open(&part.0).await.map_err(io)?;
+        while let Some(chunk) = body.body.next().await {
+            let chunk = chunk.map_err(|e| Failure::new(format!("{}: {e}", item.key)))?;
+            file.write_all(&chunk).await.map_err(io)?;
+            written += chunk.len() as u64;
+            progress(chunk.len() as u64);
+        }
+        file.flush().await.map_err(io)?;
+        drop(file);
+        if expected.is_some_and(|e| unsigned(Some(e)) != written) {
+            return Err(Failure::new(format!("{}: the connection closed early", item.key)));
+        }
+        if !overwrite && item.path.symlink_metadata().is_ok() {
+            return Ok(false);
+        }
+        tokio::fs::rename(&part.0, &item.path).await.map_err(io)?;
+        Ok(true)
+    }
+}
+
+/// Removes the file when dropped, cancellation included; after the rename there is none.
+struct Part(PathBuf);
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn unsigned(n: Option<i64>) -> u64 {
+    u64::try_from(n.unwrap_or(0)).unwrap_or(0)
+}
+
+fn profile_files(conn: &Connection, home: Option<&Path>) -> Option<ProfileFiles> {
+    let (config, credentials) = (&conn.config_file, &conn.credentials_file);
+    if config.is_empty() && credentials.is_empty() {
+        return None;
+    }
+    let mut files = ProfileFiles::builder()
+        .include_default_config_file(config.is_empty())
+        .include_default_credentials_file(credentials.is_empty());
+    for (kind, path) in [(ProfileFileKind::Config, config), (ProfileFileKind::Credentials, credentials)] {
+        if !path.is_empty() {
+            files = files.with_file(kind, expand(path, home, Path::new("")));
+        }
+    }
+    Some(files.build())
+}
+
+async fn sdk_config(conn: &Connection, home: Option<&Path>) -> Result<SdkConfig, Failure> {
+    let files = profile_files(conn, home);
+    let mut region_file = ProfileFileRegionProvider::builder();
+    let mut loader = aws_config::defaults(BehaviorVersion::latest())
+        .retry_config(RetryConfig::standard().with_max_attempts(conn.max_attempts))
+        .timeout_config(
+            TimeoutConfig::builder()
+                .connect_timeout(Duration::from_secs(conn.connect_timeout))
+                .read_timeout(Duration::from_secs(conn.read_timeout))
+                .build(),
+        );
+    if let Some(files) = &files {
+        loader = loader.profile_files(files.clone());
+        region_file = region_file.profile_files(files.clone());
+    }
+    match &conn.credentials {
+        Credentials::Chain => {}
+        Credentials::Profile(name) => {
+            // The default chain prefers AWS_ACCESS_KEY_ID over an explicitly named profile.
+            let mut provider = ProfileFileCredentialsProvider::builder().profile_name(name);
+            if let Some(files) = &files {
+                provider = provider.profile_files(files.clone());
+            }
+            region_file = region_file.profile_name(name);
+            loader = loader.profile_name(name).credentials_provider(provider.build());
+        }
+        Credentials::Static { id, secret, token } => {
+            if secret.is_empty() {
+                return Err(Failure::new("access_key_id is set without secret_access_key"));
+            }
+            loader = loader.credentials_provider(Keys::new(id, secret, token.clone(), None, "s3ek"));
+        }
+        Credentials::Anonymous => loader = loader.no_credentials(),
+    }
+    // Not the SDK's own chain: it ends in a slow instance-metadata probe.
+    let region =
+        RegionProviderChain::first_try((!conn.region.is_empty()).then(|| Region::new(conn.region.clone())))
+            .or_else(EnvironmentVariableRegionProvider::new())
+            .or_else(region_file.build())
+            .or_else("us-east-1");
+    loader = loader.region(region);
+    if !conn.endpoint.is_empty() {
+        loader = loader.endpoint_url(&conn.endpoint);
+    }
+    if conn.fips {
+        loader = loader.use_fips(true);
+    }
+    if conn.dualstack {
+        loader = loader.use_dual_stack(true);
+    }
+    if !conn.ca_bundle.is_empty() {
+        let path = expand(&conn.ca_bundle, home, Path::new(""));
+        let bad = |why: String| Failure::new(format!("ca_bundle {}: {why}", path.display()));
+        let pem = std::fs::read(&path).map_err(|e| bad(e.to_string()))?;
+        // The SDK panics on a trust store it cannot parse.
+        if !pem.windows(27).any(|w| w == b"-----BEGIN CERTIFICATE-----") {
+            return Err(bad("no PEM certificate in it".into()));
+        }
+        let context = tls::TlsContext::builder()
+            .with_trust_store(tls::TrustStore::default().with_native_roots(true).with_pem_certificate(pem))
+            .build()
+            .map_err(|e| bad(e.to_string()))?;
+        loader = loader.http_client(
+            aws_smithy_http_client::Builder::new()
+                .tls_provider(tls::Provider::Rustls(tls::rustls_provider::CryptoMode::AwsLc))
+                .tls_context(context)
+                .build_https(),
+        );
+    }
+    Ok(loader.load().await)
+}
+
+fn describe<E>(error: &SdkError<E, HttpResponse>) -> Failure
+where
+    E: ProvideErrorMetadata + std::error::Error + 'static,
+{
+    if let SdkError::ServiceError(service) = error {
+        let status = service.raw().status().as_u16().to_string();
+        let code = service.err().code().unwrap_or(&status).to_owned();
+        let message = service.err().message().unwrap_or("the server sent no message");
+        return Failure { message: text::clean(&format!("{code}: {message}")), code };
+    }
+    // The outer layers only say "dispatch failure".
+    let mut cause: &dyn std::error::Error = error;
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    Failure::new(cause.to_string())
+}
+
+/// Names in the AWS files, in the order `aws configure list-profiles` uses.
+pub async fn profiles(conn: &Connection, home: Option<&Path>) -> Vec<String> {
+    let files = profile_files(conn, home).unwrap_or_default();
+    let loaded = aws_config::profile::load(&Fs::real(), &Env::real(), &files, None).await;
+    let mut names: Vec<String> =
+        loaded.map(|set| set.profiles().map(str::to_owned).collect()).unwrap_or_default();
+    names.sort();
+    names
+}

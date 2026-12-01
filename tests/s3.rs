@@ -1,0 +1,225 @@
+//! Against the mock server of `mise run s3:up`.
+#![cfg(feature = "integration")]
+#![allow(clippy::unwrap_used, clippy::expect_used, reason = "test helpers")]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use s3ek::app::{App, Boot, Effect, Msg, Overlay, start};
+use s3ek::config::{Config, Connection, Sources};
+use s3ek::keys::Key;
+use s3ek::location::Location;
+use s3ek::run::Runtime;
+use s3ek::s3::{Kind, Store, Target};
+use s3ek::theme::Depth;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+fn config(extra: &[(&str, &str)]) -> Config {
+    let mut flags = BTreeMap::new();
+    for (k, v) in [
+        ("endpoint", "http://127.0.0.1:5055"),
+        ("region", "us-east-1"),
+        ("access_key_id", "fixture"),
+        ("secret_access_key", "fixture"),
+    ]
+    .iter()
+    .chain(extra)
+    {
+        flags.insert((*k).to_owned(), (*v).to_owned());
+    }
+    Config::load(&Sources { flags, ..Sources::default() }).unwrap()
+}
+
+fn connection() -> Connection {
+    config(&[]).connection()
+}
+
+fn store() -> Arc<Store> {
+    Store::new(connection(), None)
+}
+
+fn target(kind: Kind, key: &str) -> Target {
+    Target { kind, bucket: "docs".into(), key: key.into(), size: 0 }
+}
+
+#[tokio::test]
+async fn lists_buckets_prefixes_and_pages() {
+    let s = store();
+    let root = s.list(&Location::default(), None).await.unwrap();
+    let mut names: Vec<_> = root.entries.iter().map(|e| e.key.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["bulk", "docs", "empty"]);
+
+    let reports = s.list(&Location::parse("docs/reports"), None).await.unwrap();
+    let names: Vec<_> = reports.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["2025/", "2026/"], "the marker object is not an entry");
+
+    let (mut token, mut total) = (None, 0);
+    loop {
+        let page = s.list(&Location::parse("bulk"), token).await.unwrap();
+        total += page.entries.len();
+        token = page.next;
+        if token.is_none() {
+            break;
+        }
+    }
+    assert_eq!(total, 2500);
+}
+
+#[tokio::test]
+async fn a_preview_reads_only_the_head() {
+    let s = store();
+    let head = s.head("docs", "large.bin", 20 << 20, 4096).await.unwrap();
+    assert_eq!((head.bytes.len(), head.total), (4096, 20 << 20));
+    assert_eq!(head.metadata, [("owner".to_owned(), "fixture".to_owned())]);
+    assert!(s.head("docs", "empty.txt", 0, 4096).await.unwrap().bytes.is_empty());
+    assert_eq!(s.head("docs", "nope", 1, 10).await.unwrap_err().code, "NoSuchKey");
+}
+
+#[tokio::test]
+async fn an_unreachable_endpoint_is_an_error() {
+    let mut conn = connection();
+    conn.endpoint = "http://127.0.0.1:1".into();
+    conn.max_attempts = 1;
+    let e = Store::new(conn, None).list(&Location::default(), None).await.unwrap_err();
+    assert!(e.message.to_lowercase().contains("refused"), "{}", e.message);
+}
+
+#[tokio::test]
+async fn a_prefix_cannot_write_outside_its_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("a/b/evil/");
+    let plan =
+        store().plan(&[target(Kind::Prefix, "evil/")], dest.to_str().unwrap(), dir.path()).await.unwrap();
+    assert_eq!(plan.items.len(), 1);
+    assert_eq!(plan.items[0].path, dest.join("fine.txt"));
+    assert_eq!(plan.rejected, ["evil/../../escape.txt", "evil//double.txt"]);
+}
+
+#[tokio::test]
+async fn a_lone_object_goes_to_the_path_or_into_the_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = [target(Kind::Object, "reports/2026/january.txt")];
+    for (input, want) in [("x.txt", "x.txt"), ("new/", "new/january.txt"), (".", "./january.txt")] {
+        let plan = store().plan(&t, input, dir.path()).await.unwrap();
+        assert_eq!(plan.items[0].path, dir.path().join(want));
+    }
+}
+
+#[tokio::test]
+async fn existing_files_are_kept_unless_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store();
+    let path = dir.path().join("j.txt");
+    std::fs::write(&path, "mine").unwrap();
+    let t = [target(Kind::Object, "reports/2026/january.txt")];
+    let plan = s.plan(&t, "j.txt", dir.path()).await.unwrap();
+    assert_eq!(plan.conflicts, 1);
+    assert!(!s.download(&plan.items[0], false, "1", |_| {}).await.unwrap());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+    assert!(s.download(&plan.items[0], true, "1", |_| {}).await.unwrap());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "january\n");
+}
+
+#[tokio::test]
+async fn an_aborted_download_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store();
+    let plan = s.plan(&[target(Kind::Object, "large.bin")], "big", dir.path()).await.unwrap();
+    let (tx, mut rx) = unbounded_channel();
+    let task = tokio::spawn(async move {
+        s.download(&plan.items[0], false, "1", |n| {
+            let _ = tx.send(n);
+        })
+        .await
+    });
+    rx.recv().await.unwrap();
+    task.abort();
+    let _ = task.await;
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+/// The whole application, without a terminal.
+struct Session {
+    app: App,
+    runtime: Runtime,
+    rx: UnboundedReceiver<Msg>,
+}
+
+impl Session {
+    fn new(at: &str, cwd: &std::path::Path) -> Self {
+        let (tx, rx) = unbounded_channel();
+        let (app, fx) = start(Boot {
+            config: config(&[]),
+            location: Some(Location::parse(at)),
+            depth: Depth::True,
+            size: (120, 30),
+            home: None,
+            cwd: cwd.to_str().unwrap().into(),
+        });
+        let runtime = Runtime::new(tx, None, cwd.into());
+        let mut session = Self { app, runtime, rx };
+        session.apply(fx);
+        session
+    }
+
+    fn apply(&mut self, fx: Vec<Effect>) {
+        fx.into_iter().for_each(|e| self.runtime.run(e));
+    }
+
+    fn keys(&mut self, keys: &str) {
+        for c in keys.chars() {
+            let key = match c {
+                '\n' => Key::Enter,
+                '\u{15}' => Key::Ctrl('u'),
+                c => Key::Char(c),
+            };
+            let fx = self.app.update(Msg::Key(key));
+            self.apply(fx);
+        }
+    }
+
+    async fn until(&mut self, what: impl Fn(&App) -> bool) {
+        while !what(&self.app) {
+            let msg = tokio::time::timeout(Duration::from_secs(20), self.rx.recv()).await;
+            let fx = self.app.update(msg.expect("timed out").unwrap());
+            self.apply(fx);
+        }
+    }
+}
+
+#[tokio::test]
+async fn browses_previews_and_downloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::new("docs/reports/2026/", dir.path());
+    s.until(|a| a.visible.len() == 2).await;
+    s.until(|a| a.lines.first().is_some_and(|l| l[0].text == "february")).await;
+    s.keys("w");
+    let Some(Overlay::Download { input, .. }) = &s.app.overlay else { panic!() };
+    assert_eq!(input.text, format!("{}/february.txt", dir.path().display()));
+    s.keys("\n");
+    s.until(|a| a.jobs.is_empty()).await;
+    assert_eq!(std::fs::read_to_string(dir.path().join("february.txt")).unwrap(), "february\n");
+
+    s.keys("h");
+    s.until(|a| a.at.uri() == "s3://docs/reports/" && a.entry().is_some_and(|e| e.name == "2026/")).await;
+    s.keys("kvjw\n");
+    s.until(|a| a.jobs.is_empty()).await;
+    assert!(dir.path().join("2025/old.txt").is_file());
+    assert!(dir.path().join("2026/january.txt").is_file());
+
+    s.keys("gw\n");
+    s.until(|a| matches!(a.overlay, Some(Overlay::Conflict { .. }))).await;
+    s.keys("\n");
+    assert!(s.app.overlay.is_none() && s.app.jobs.is_empty(), "the default answer cancels");
+}
+
+#[tokio::test]
+async fn a_long_listing_loads_every_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::new("bulk", dir.path());
+    s.until(|a| a.visible.len() == 2500).await;
+    s.keys("G");
+    assert_eq!(s.app.entry().unwrap().name, "item-02499.txt");
+}
