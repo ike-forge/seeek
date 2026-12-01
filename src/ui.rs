@@ -336,7 +336,8 @@ impl Ui<'_, '_> {
             } else {
                 format!("{}: retry. {}: another connection.", key(Action::Refresh), key(Action::Connections))
             };
-            (format!("{}\n\n{hint}", error.message), Role::error)
+            let asked = clean(&self.app.conn.label());
+            (format!("{}\n\nAsked as {asked}.\n\n{hint}", error.message), Role::error)
         } else if listing.loading {
             ("loading".into(), Role::text_dim)
         } else if !self.app.filter.text.is_empty() {
@@ -582,7 +583,7 @@ impl Ui<'_, '_> {
                         Line::from(vec![
                             self.span(Role::text_faint, format!("{kind:<12} ")),
                             self.span(Role::text, format!("{:<24} ", clean(name))),
-                            self.span(Role::text_dim, clean(&app.config.pick(c).endpoint)),
+                            self.span(Role::text_dim, clean(app.config.pick(c).place())),
                         ])
                     })
                     .collect();

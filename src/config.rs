@@ -358,16 +358,22 @@ impl Connection {
     }
 
     pub fn label(&self) -> String {
-        if !self.name.is_empty() {
-            return self.name.clone();
-        }
         let who = match &self.credentials {
-            Credentials::Chain => "default".into(),
-            Credentials::Profile(p) => p.clone(),
+            Credentials::Profile(p) => format!("profile {p}"),
+            Credentials::Chain => "default credentials".into(),
             Credentials::Static { .. } => "static keys".into(),
             Credentials::Anonymous => "anonymous".into(),
         };
-        if self.endpoint.is_empty() { who } else { format!("{who} at {}", self.endpoint) }
+        let who = if self.name.is_empty() { who } else { self.name.clone() };
+        format!("{who} at {}", self.place())
+    }
+
+    /// Without an endpoint the SDK decides, from the environment and the profile.
+    pub fn place(&self) -> &str {
+        match self.endpoint.split_once("://") {
+            Some((_, host)) => host,
+            None => "default AWS endpoint",
+        }
     }
 }
 

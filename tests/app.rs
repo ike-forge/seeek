@@ -427,7 +427,7 @@ fn asked(top: &str, location: Option<&str>) -> (App, Vec<Effect>) {
 fn an_open_choice_of_connection_is_asked_before_anything_is_contacted() {
     let (mut a, fx) = asked("", Some("b/p/"));
     assert!(matches!(fx[..], [Effect::Profiles { .. }]), "{fx:?}");
-    assert!(frame(&a).contains("http://two"));
+    assert!(frame(&a).contains("two                      two"));
     let fx = a.update(Msg::Key(Key::Down));
     assert!(fx.is_empty());
     let fx = a.update(Msg::Key(Key::Enter));
@@ -455,4 +455,25 @@ fn diagnostics_come_before_the_question() {
     assert!(matches!(a.overlay, Some(Overlay::Diagnostics { .. })));
     a.update(Msg::Key(Key::Esc));
     assert!(!a.quit && matches!(a.overlay, Some(Overlay::Connections { .. })));
+}
+
+#[test]
+fn a_profile_behind_a_connection_is_not_offered_bare() {
+    let (mut a, _) = asked("[connections.three]\nprofile='shared'", None);
+    let names = vec!["other".into(), "shared".into()];
+    a.update(Msg::Profiles { epoch: 1, names });
+    let shown = frame(&a);
+    assert!(shown.contains("other") && !shown.contains("shared"), "{shown}");
+}
+
+#[test]
+fn a_failure_says_who_was_asked_and_where() {
+    let (mut a, fx) = asked("connection='one'", None);
+    for e in fx {
+        if let Effect::List { epoch, at, request, .. } = e {
+            let e = Failure { code: "InvalidAccessKeyId".into(), message: "no".into() };
+            a.update(Msg::Listed { epoch, at, request, result: Err(e) });
+        }
+    }
+    assert!(frame(&a).contains("Asked as one at one."), "{}", frame(&a));
 }

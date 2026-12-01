@@ -1075,13 +1075,17 @@ impl App {
         rows.into_iter().map(|r| r.2).collect()
     }
 
+    /// A profile that a connection uses is not offered bare: it would go to AWS
+    /// instead of the connection's endpoint, under the same name.
+    fn configured(&self, profile: &str) -> bool {
+        self.config.connections.values().any(|c| c.get("profile").is_some_and(|p| p == profile))
+    }
+
     pub fn connection_rows(&self, query: &str) -> Vec<Choice> {
-        let all = self
-            .config
-            .connections
-            .keys()
-            .map(|n| Choice::Connection(n.clone()))
-            .chain(self.profiles.iter().map(|n| Choice::Profile(n.clone())));
+        let all =
+            self.config.connections.keys().map(|n| Choice::Connection(n.clone())).chain(
+                self.profiles.iter().filter(|p| !self.configured(p)).map(|n| Choice::Profile(n.clone())),
+            );
         match Fuzzy::new(query) {
             None => all.collect(),
             Some(fuzzy) => all
