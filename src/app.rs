@@ -102,11 +102,57 @@ pub struct Job {
     pub phase: Phase,
 }
 
+/// Opens for choosing; `/` starts a search, as in the panels.
+#[derive(Debug, Clone, Default)]
+pub struct Picker {
+    pub search: Input,
+    pub searching: bool,
+    pub cursor: usize,
+}
+
+enum Picked {
+    Close,
+    Accept,
+    Nothing,
+}
+
+impl Picker {
+    /// `len` counts the rows that match now.
+    fn key(&mut self, key: Key, len: usize) -> Picked {
+        let last = len.saturating_sub(1);
+        match key {
+            Key::Enter if len > 0 => return Picked::Accept,
+            Key::Enter => {}
+            Key::Esc if self.searching || !self.search.text.is_empty() => *self = Self::default(),
+            Key::Esc => return Picked::Close,
+            Key::Down => self.cursor = (self.cursor + 1).min(last),
+            Key::Up => self.cursor = self.cursor.saturating_sub(1),
+            Key::PageDown => self.cursor = (self.cursor + 10).min(last),
+            Key::PageUp => self.cursor = self.cursor.saturating_sub(10),
+            _ if self.searching => {
+                if edit(&mut self.search, key) {
+                    self.cursor = 0;
+                }
+            }
+            Key::Char('/') => self.searching = true,
+            Key::Char('j') => self.cursor = (self.cursor + 1).min(last),
+            Key::Char('k') => self.cursor = self.cursor.saturating_sub(1),
+            Key::Ctrl('d') => self.cursor = (self.cursor + 10).min(last),
+            Key::Ctrl('u') => self.cursor = self.cursor.saturating_sub(10),
+            Key::Char('g') | Key::Home => self.cursor = 0,
+            Key::Char('G') | Key::End => self.cursor = last,
+            Key::Char('q') => return Picked::Close,
+            _ => {}
+        }
+        Picked::Nothing
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Overlay {
-    Palette { input: Input, cursor: usize },
+    Palette(Picker),
     Themes { cursor: usize, before: usize },
-    Connections { input: Input, cursor: usize },
+    Connections(Picker),
     Goto(Input),
     Download { input: Input, targets: Vec<Target>, error: Option<String>, hints: Vec<String> },
     Conflict { job: u64, plan: Plan, cursor: usize },
@@ -758,7 +804,7 @@ impl App {
     /// Until a connection is picked, its picker is all there is; diagnostics go first.
     fn prompt(&mut self) {
         if self.choosing && self.overlay.is_none() {
-            self.overlay = Some(Overlay::Connections { input: Input::default(), cursor: 0 });
+            self.overlay = Some(Overlay::Connections(Picker::default()));
         }
     }
 
@@ -921,7 +967,7 @@ impl App {
                 self.overlay = Some(Overlay::Goto(Input::new(&uri)));
             }
             Action::Connections => {
-                self.overlay = Some(Overlay::Connections { input: Input::default(), cursor: 0 });
+                self.overlay = Some(Overlay::Connections(Picker::default()));
                 let conn = self.config.connection();
                 fx.push(Effect::Profiles { epoch: self.epoch, conn });
             }
@@ -941,7 +987,7 @@ impl App {
                 self.say(Tone::Info, "downloads cancelled; finished files are kept");
             }
             Action::Palette => {
-                self.overlay = Some(Overlay::Palette { input: Input::default(), cursor: 0 });
+                self.overlay = Some(Overlay::Palette(Picker::default()));
             }
             Action::Escape => self.escape(fx),
             Action::Quit if self.jobs.is_empty() => self.quit = true,
@@ -1120,12 +1166,6 @@ impl App {
     }
 
     fn overlay_key(&mut self, mut overlay: Overlay, key: Key, fx: &mut Vec<Effect>) {
-        // The letters are text in most dialogs.
-        let key = match key {
-            Key::Ctrl('j' | 'n') => Key::Down,
-            Key::Ctrl('k' | 'p') => Key::Up,
-            key => key,
-        };
         let step = |cursor: usize, len: usize| match key {
             Key::Down | Key::Tab => (cursor + 1).min(len.saturating_sub(1)),
             Key::Up | Key::BackTab => cursor.saturating_sub(1),
@@ -1134,24 +1174,23 @@ impl App {
             _ => cursor,
         };
         match &mut overlay {
-            Overlay::Palette { input, cursor } => match key {
-                Key::Esc => return,
-                Key::Enter => {
-                    let Some(spec) = self.palette_rows(&input.text).get(*cursor).copied() else {
-                        self.overlay = Some(overlay);
+            Overlay::Palette(picker) => {
+                let rows = self.palette_rows(&picker.search.text);
+                match picker.key(key, rows.len()) {
+                    Picked::Close => return,
+                    Picked::Accept => {
+                        let Some(spec) = rows.get(picker.cursor) else { return };
+                        self.recent.retain(|a| *a != spec.action);
+                        self.recent.push(spec.action);
+                        // Esc from the palette already left it.
+                        if spec.action != Action::Escape {
+                            self.perform(spec.action, fx);
+                        }
                         return;
-                    };
-                    self.recent.retain(|a| *a != spec.action);
-                    self.recent.push(spec.action);
-                    // Esc from the palette already left it.
-                    if spec.action != Action::Escape {
-                        self.perform(spec.action, fx);
                     }
-                    return;
+                    Picked::Nothing => {}
                 }
-                _ if edit(input, key) => *cursor = 0,
-                _ => *cursor = step(*cursor, self.palette_rows(&input.text).len()),
-            },
+            }
             Overlay::Themes { cursor, before } => {
                 match key {
                     Key::Esc | Key::Char('q') => {
@@ -1173,21 +1212,22 @@ impl App {
                 }
                 self.theme = *cursor;
             }
-            Overlay::Connections { input, cursor } => match key {
-                Key::Esc => {
-                    self.quit |= self.choosing;
-                    return;
-                }
-                Key::Enter => {
-                    if let Some(choice) = self.connection_rows(&input.text).get(*cursor) {
+            Overlay::Connections(picker) => {
+                let rows = self.connection_rows(&picker.search.text);
+                match picker.key(key, rows.len()) {
+                    Picked::Close => {
+                        self.quit |= self.choosing;
+                        return;
+                    }
+                    Picked::Accept => {
+                        let Some(choice) = rows.get(picker.cursor) else { return };
                         let conn = self.config.pick(choice);
                         self.connect(conn, fx);
                         return;
                     }
+                    Picked::Nothing => {}
                 }
-                _ if edit(input, key) => *cursor = 0,
-                _ => *cursor = step(*cursor, self.connection_rows(&input.text).len()),
-            },
+            }
             Overlay::Goto(input) => match key {
                 Key::Esc => return,
                 Key::Enter => {
@@ -1381,8 +1421,8 @@ impl App {
                 self.rearrange(fx);
             }
             Key::Enter => self.filtering = false,
-            Key::Down | Key::Ctrl('j') => self.step(self.cursor + 1, fx),
-            Key::Up | Key::Ctrl('k') => self.step(self.cursor.saturating_sub(1), fx),
+            Key::Down => self.step(self.cursor + 1, fx),
+            Key::Up => self.step(self.cursor.saturating_sub(1), fx),
             _ => {
                 if edit(&mut self.filter, key) {
                     self.rearrange(fx);
@@ -1419,9 +1459,9 @@ impl App {
         match &mut self.overlay {
             Some(Overlay::Goto(input)) => input.insert(text.trim()),
             Some(Overlay::Download { input, .. }) => input.insert(text.trim()),
-            Some(Overlay::Palette { input, cursor } | Overlay::Connections { input, cursor }) => {
-                input.insert(text);
-                *cursor = 0;
+            Some(Overlay::Palette(picker) | Overlay::Connections(picker)) if picker.searching => {
+                picker.search.insert(text);
+                picker.cursor = 0;
             }
             Some(_) => {}
             None if self.searching => {
@@ -1489,10 +1529,10 @@ impl App {
 
     pub fn dialog_area(&self, overlay: &Overlay) -> Rect {
         let rows = match overlay {
-            Overlay::Palette { .. } | Overlay::Log { .. } | Overlay::Diagnostics { .. } => usize::MAX,
+            Overlay::Palette(_) | Overlay::Log { .. } | Overlay::Diagnostics { .. } => usize::MAX,
             Overlay::Themes { .. } => self.themes.len(),
             // Unfiltered, so that typing does not resize it.
-            Overlay::Connections { .. } => 1 + self.connection_rows("").len().max(2),
+            Overlay::Connections(_) => self.connection_rows("").len().max(2),
             Overlay::Goto(_) => 1,
             Overlay::Download { .. } => 8,
             Overlay::Conflict { .. } => 7,
@@ -1504,9 +1544,11 @@ impl App {
     /// Right-aligned on the dialog's last row; those that do not fit are left out.
     pub fn buttons(&self, overlay: &Overlay, area: Rect) -> Vec<Button> {
         let wanted: &[(Key, &str)] = match overlay {
-            Overlay::Palette { .. } => &[(Key::Enter, "Run")],
+            Overlay::Palette(p) if p.searching => &[(Key::Enter, "Run")],
+            Overlay::Palette(_) => &[(Key::Enter, "Run"), (Key::Char('/'), "Search")],
             Overlay::Themes { .. } => &[(Key::Enter, "Apply")],
-            Overlay::Connections { .. } => &[(Key::Enter, "Connect")],
+            Overlay::Connections(p) if p.searching => &[(Key::Enter, "Connect")],
+            Overlay::Connections(_) => &[(Key::Enter, "Connect"), (Key::Char('/'), "Search")],
             Overlay::Goto(_) => &[(Key::Enter, "Go")],
             Overlay::Download { .. } => &[(Key::Enter, "Download"), (Key::Tab, "Complete path")],
             Overlay::Conflict { .. } => &[(Key::Enter, "Confirm")],
@@ -1524,6 +1566,7 @@ impl App {
                 Key::Enter if self.config.get("glyphs") == "ascii" => "enter",
                 Key::Enter => "⏎",
                 Key::Tab => "tab",
+                Key::Char('/') => "/",
                 _ => "y",
             };
             let width = u16::try_from(text::width(glyph) + name.len() + 3).unwrap_or(0);
@@ -1547,13 +1590,13 @@ impl App {
         }
         let rows = usize::from(area.height.saturating_sub(2 + layout::FOOTER));
         let picked = match &mut overlay {
-            Overlay::Palette { input, cursor } => {
-                let len = self.palette_rows(&input.text).len();
-                pick(cursor, row.checked_sub(1), rows.saturating_sub(1), len)
+            Overlay::Palette(picker) => {
+                let len = self.palette_rows(&picker.search.text).len();
+                pick(&mut picker.cursor, Some(row), rows, len)
             }
-            Overlay::Connections { input, cursor } => {
-                let len = self.connection_rows(&input.text).len();
-                pick(cursor, row.checked_sub(1), rows.saturating_sub(1), len)
+            Overlay::Connections(picker) => {
+                let len = self.connection_rows(&picker.search.text).len();
+                pick(&mut picker.cursor, Some(row), rows, len)
             }
             Overlay::Themes { cursor, .. } => pick(cursor, Some(row), rows, self.themes.len()),
             Overlay::Conflict { cursor, .. } => pick(cursor, row.checked_sub(4), 3, 3),
@@ -1782,7 +1825,7 @@ impl App {
 }
 
 /// Chords a text field uses itself.
-const EDITING: &[char] = &['u', 'w', 'j', 'k'];
+const EDITING: &[char] = &['u', 'w'];
 
 /// True when the text changed.
 fn edit(input: &mut Input, key: Key) -> bool {

@@ -454,7 +454,7 @@ fn diagnostics_come_before_the_question() {
     let (mut a, _) = asked("nope=1", None);
     assert!(matches!(a.overlay, Some(Overlay::Diagnostics { .. })));
     a.update(Msg::Key(Key::Esc));
-    assert!(!a.quit && matches!(a.overlay, Some(Overlay::Connections { .. })));
+    assert!(!a.quit && matches!(a.overlay, Some(Overlay::Connections(_))));
 }
 
 #[test]
@@ -532,20 +532,33 @@ fn an_object_that_turns_out_binary_gives_the_focus_back() {
 }
 
 #[test]
-fn ctrl_j_and_k_move_in_lists_dialogs_and_the_filter() {
-    let mut a = app();
-    keys_raw(&mut a, Key::Ctrl('j'));
-    assert_eq!(a.cursor, 1);
-    keys(&mut a, "/.");
-    let before = a.cursor;
-    keys_raw(&mut a, Key::Ctrl('j'));
-    assert!(a.filtering && a.cursor == before + 1);
+fn pickers_open_for_choosing_and_search_on_slash() {
+    let at = |a: &App| match &a.overlay {
+        Some(Overlay::Connections(p)) => (p.cursor, p.searching, p.search.text.clone()),
+        other => panic!("{other:?}"),
+    };
+    let (mut a, _) = asked("", None);
+    keys(&mut a, "j");
+    assert_eq!(at(&a), (1, false, String::new()));
+    keys(&mut a, "gG/");
+    assert!(at(&a).1 && frame(&a).contains("/ "));
+    keys(&mut a, "two");
+    assert_eq!(at(&a), (0, true, "two".into()));
+    assert!(!frame(&a).contains("http") && frame(&a).contains("/two"));
+    keys(&mut a, "\u{1b}");
+    assert_eq!(at(&a), (0, false, String::new()));
+    let fx = keys(&mut a, "/two\n");
+    assert!(matches!(&fx[0], Effect::Connect { conn, .. } if conn.name == "two"));
 
     let (mut a, _) = asked("", None);
-    keys_raw(&mut a, Key::Ctrl('j'));
-    assert!(matches!(a.overlay, Some(Overlay::Connections { cursor: 1, .. })));
-    keys_raw(&mut a, Key::Ctrl('k'));
-    assert!(matches!(a.overlay, Some(Overlay::Connections { cursor: 0, .. })));
+    keys(&mut a, "/zzz\n");
+    assert!(frame(&a).contains("No match.") && !a.quit);
+    keys(&mut a, "\u{1b}q");
+    assert!(a.quit);
+
+    let mut a = app();
+    keys(&mut a, "?/theme\n");
+    assert!(matches!(a.overlay, Some(Overlay::Themes { .. })));
 }
 
 #[test]

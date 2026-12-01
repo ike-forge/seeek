@@ -150,8 +150,8 @@ pub const SPECS: &[Spec] = &[
     spec(Action::Themes, "themes", &["ctrl-t"], "change theme", "Global", "colours, light and dark"),
     spec(Action::Log, "log", &["L"], "command log", "Global", "aws CLI equivalents of what ran, and errors"),
     spec(Action::Diagnostics, "diagnostics", &["D"], "diagnostics", "Global", "configuration problems"),
-    fixed(spec(Action::Down, "down", &["j", "down", "ctrl-j"], "down", "Motion", "next row or line")),
-    fixed(spec(Action::Up, "up", &["k", "up", "ctrl-k"], "up", "Motion", "previous row or line")),
+    fixed(spec(Action::Down, "down", &["j", "down"], "down", "Motion", "next row or line")),
+    fixed(spec(Action::Up, "up", &["k", "up"], "up", "Motion", "previous row or line")),
     fixed(spec(Action::Bottom, "bottom", &["G", "end"], "last", "Motion", "bottom")),
     fixed(spec(Action::Top, "top", &["g", "home"], "first", "Motion", "top")),
     fixed(spec(Action::HalfDown, "half_down", &["ctrl-d", "pagedown"], "half page down", "Motion", "")),
@@ -202,7 +202,7 @@ pub fn parse(text: &str) -> Option<Key> {
 }
 
 /// Keys the terminal or multiplexer owns, and those that arrive as another key.
-const RESERVED: &[char] = &['a', 'b', 's', 'q', 'z', 'i', 'm', 'h', '['];
+const RESERVED: &[char] = &['a', 'b', 's', 'q', 'z', 'i', 'm', 'h', 'j', '['];
 
 #[derive(Debug, Clone)]
 pub struct Keymap {

@@ -7,12 +7,10 @@ twice.
 |---|---|---|
 | `j` `k` `g` `G` `ctrl-d` `ctrl-u`, arrows, `Home` `End` `PageUp` `PageDown` | move | vim |
 | `h` `Backspace` / `l` `Enter` | parent / open | yazi; only a text object is entered |
-| `ctrl-j` `ctrl-k` | move, in dialogs and the filter too, where letters are text | fzf |
-| `ctrl-n` `ctrl-p` | the same, in dialogs | fzf |
 | `w`, `ctrl-e` | download | vim's write; `ctrl-e` is LazyDB's export |
 | `Space`, `v` | mark, visual range | yazi, vim |
 | `y` | copy the `s3://` URI; in the log, the line | vim |
-| `/` | filter the list, search the preview | vim |
+| `/` | filter the list, search the preview and the pickers | vim |
 | `n` `N` | next / previous match | vim |
 | `s` `S` | sort by name, size, modified / reverse | LazyDB; shifted is the stronger variant |
 | `r` | refresh | LazyGit |
@@ -48,4 +46,4 @@ twice.
 
 - Letters free: `a b d e f i m o p t u x`
 - Shifted free: `A B C E F H I M O P Q R T U V W X Y Z`
-- Chords free: `f l n r v y`; `ctrl-u` and `ctrl-w` edit inside text input
+- Chords free: `f k l n r v y`; `ctrl-u` and `ctrl-w` edit inside text input

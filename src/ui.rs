@@ -7,7 +7,7 @@ use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
-use crate::app::{App, CONFLICT, Focus, Listing, Overlay, Phase, Shown, Tone, overlay_offset};
+use crate::app::{App, CONFLICT, Focus, Listing, Overlay, Phase, Picker, Shown, Tone, overlay_offset};
 use crate::config::Choice;
 use crate::keys::Action;
 use crate::layout::{FOOTER, MIN_HEIGHT, MIN_WIDTH};
@@ -526,6 +526,21 @@ impl Ui<'_, '_> {
         Rect::new(area.x, area.y + y, area.width, area.height - y)
     }
 
+    /// The search shows beside the buttons, and only once there is one.
+    fn picker(&mut self, area: Rect, inner: Rect, picker: &Picker, rows: Vec<Line<'_>>) {
+        self.choices(inner, picker.cursor, rows);
+        if !picker.searching {
+            return;
+        }
+        let overlay = self.app.overlay.as_ref();
+        let buttons = overlay.map(|o| self.app.buttons(o, area)).unwrap_or_default();
+        let right = buttons.iter().map(|b| b.area.x).min().unwrap_or(inner.right());
+        let width = right.saturating_sub(inner.x);
+        if area.height >= 3 + FOOTER {
+            self.input(Rect::new(inner.x, area.bottom() - 2, width, 1), "/", &picker.search);
+        }
+    }
+
     fn choices(&mut self, area: Rect, cursor: usize, rows: Vec<Line<'_>>) {
         let shown = usize::from(area.height);
         let offset = overlay_offset(cursor, shown);
@@ -541,11 +556,10 @@ impl Ui<'_, '_> {
     fn overlay(&mut self, overlay: &Overlay, area: Rect) {
         let app = self.app;
         match overlay {
-            Overlay::Palette { input, cursor } => {
+            Overlay::Palette(picker) => {
                 let inner = self.dialog(area, "Commands");
-                self.input(inner, "> ", input);
                 let rows = app
-                    .palette_rows(&input.text)
+                    .palette_rows(&picker.search.text)
                     .into_iter()
                     .map(|s| {
                         let off = app.unavailable(s.action);
@@ -559,7 +573,7 @@ impl Ui<'_, '_> {
                         ])
                     })
                     .collect();
-                self.choices(Self::below(inner, 1), *cursor, rows);
+                self.picker(area, inner, picker, rows);
             }
             Overlay::Themes { cursor, .. } => {
                 let inner = self.dialog(area, "Theme");
@@ -567,13 +581,17 @@ impl Ui<'_, '_> {
                     app.themes.iter().map(|t| Line::from(self.span(Role::text, t.0.as_str()))).collect();
                 self.choices(inner, *cursor, rows);
             }
-            Overlay::Connections { input, cursor } => {
+            Overlay::Connections(picker) => {
                 let inner = self.dialog(area, "Connection");
-                self.input(inner, "> ", input);
-                let choices = app.connection_rows(&input.text);
+                let choices = app.connection_rows(&picker.search.text);
                 if choices.is_empty() {
-                    let text = "None found. Add a profile to ~/.aws/credentials or a [connections.name] table to the config.";
-                    self.wrapped(Self::below(inner, 1), text, Role::text_dim);
+                    let text = if picker.search.text.is_empty() {
+                        "None found. Add a profile to ~/.aws/credentials or a [connections.name] table to the config."
+                    } else {
+                        "No match."
+                    };
+                    self.wrapped(inner, text, Role::text_dim);
+                    self.picker(area, inner, picker, vec![]);
                     return;
                 }
                 let rows = choices
@@ -590,7 +608,7 @@ impl Ui<'_, '_> {
                         ])
                     })
                     .collect();
-                self.choices(Self::below(inner, 1), *cursor, rows);
+                self.picker(area, inner, picker, rows);
             }
             Overlay::Goto(input) => {
                 let inner = self.dialog(area, "Go to bucket or prefix");
