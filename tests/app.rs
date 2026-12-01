@@ -344,7 +344,7 @@ fn the_mouse_selects_opens_and_runs_the_bar() {
     a.update(Msg::Mouse(Mouse::Click, 0, 0));
     assert!(a.overlay.is_none());
     let preview = a.areas().preview;
-    a.update(Msg::Mouse(Mouse::Click, preview.x + 16, preview.y));
+    a.update(Msg::Mouse(Mouse::Click, preview.x + 12, preview.y));
     let top = frame(&a).lines().nth(1).unwrap().to_owned();
     assert!(a.tab == preview::Tab::Raw, "{top}");
 }
@@ -387,7 +387,7 @@ fn every_level_shows_the_same_words() {
 fn the_main_frame() {
     let shown = frame(&sized(&[("glyphs", "ascii")], (80, 12), Depth::True));
     let want = [
-        "+[1]-Objects 4-------------------------++[2]-Preview - Raw - Info--------------+",
+        "+Objects 4-----------------------------++Preview - Raw - Info------------------+",
         "|> / dir/                    2026-01-01||loading                               |",
         "|  - a.md               30B  2026-01-01||                                      |",
         "|  - b.txt              10B  2026-01-01||                                      |",
@@ -476,4 +476,111 @@ fn a_failure_says_who_was_asked_and_where() {
         }
     }
     assert!(frame(&a).contains("Asked as one at one."), "{}", frame(&a));
+}
+
+fn binary(a: &mut App) {
+    let fx = keys_raw(a, Key::Char('j'));
+    let Some(Effect::Hover(n)) = fx.into_iter().find(|e| matches!(e, Effect::Hover(_))) else { panic!() };
+    let fx = a.update(Msg::HoverDue(n));
+    let Some(Effect::Preview { epoch, request, entry, width, .. }) =
+        fx.into_iter().find(|e| matches!(e, Effect::Preview { .. }))
+    else {
+        panic!()
+    };
+    let head = Arc::new(Head {
+        bytes: vec![0, 1, 2],
+        total: 3,
+        content_type: String::new(),
+        encoding: String::new(),
+        metadata: vec![],
+    });
+    let doc = preview::build(&entry, "s3://b/k", &head, width);
+    a.update(Msg::Previewed { epoch, request, result: Ok((head, doc)) });
+}
+
+fn keys_raw(a: &mut App, key: Key) -> Vec<Effect> {
+    a.update(Msg::Key(key))
+}
+
+#[test]
+fn only_text_is_entered() {
+    let mut a = app();
+    binary(&mut a);
+    for key in [Key::Char('l'), Key::Enter, Key::Char('+')] {
+        keys_raw(&mut a, key);
+        assert!(a.focus == Focus::Objects && !a.zoom, "{key:?}");
+    }
+    for key in [Key::Tab, Key::BackTab, Key::Char('1'), Key::Char('2')] {
+        assert!(keys_raw(&mut a, key).is_empty() && a.focus == Focus::Objects);
+    }
+}
+
+#[test]
+fn an_object_that_turns_out_binary_gives_the_focus_back() {
+    let mut a = app();
+    let fx = keys_raw(&mut a, Key::Char('j'));
+    keys_raw(&mut a, Key::Enter);
+    assert_eq!(a.focus, Focus::Preview);
+    let Effect::Hover(n) = fx[0] else { panic!() };
+    for e in a.update(Msg::HoverDue(n)) {
+        if let Effect::Preview { epoch, request, .. } = e {
+            let gone = Failure { code: "NoSuchKey".into(), message: "gone".into() };
+            a.update(Msg::Previewed { epoch, request, result: Err(gone) });
+        }
+    }
+    assert_eq!(a.focus, Focus::Objects);
+}
+
+#[test]
+fn ctrl_j_and_k_move_in_lists_dialogs_and_the_filter() {
+    let mut a = app();
+    keys_raw(&mut a, Key::Ctrl('j'));
+    assert_eq!(a.cursor, 1);
+    keys(&mut a, "/.");
+    let before = a.cursor;
+    keys_raw(&mut a, Key::Ctrl('j'));
+    assert!(a.filtering && a.cursor == before + 1);
+
+    let (mut a, _) = asked("", None);
+    keys_raw(&mut a, Key::Ctrl('j'));
+    assert!(matches!(a.overlay, Some(Overlay::Connections { cursor: 1, .. })));
+    keys_raw(&mut a, Key::Ctrl('k'));
+    assert!(matches!(a.overlay, Some(Overlay::Connections { cursor: 0, .. })));
+}
+
+#[test]
+fn the_connection_dialog_has_a_button_that_connects() {
+    let (mut a, _) = asked("", None);
+    let shown = frame(&a);
+    assert!(
+        shown.contains("⏎ Connect") && shown.contains(" Connection ") && !shown.contains("esc quits"),
+        "{shown}"
+    );
+    let overlay = a.overlay.clone().unwrap();
+    let button = a.buttons(&overlay, a.dialog_area(&overlay))[0].area;
+    let fx = a.update(Msg::Mouse(Mouse::Click, button.x + 1, button.y));
+    assert!(matches!(fx[0], Effect::Connect { .. }));
+}
+
+#[test]
+fn a_dialog_sits_on_the_themes_background() {
+    let (a, _) = asked("", None);
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    terminal.draw(|f| s3ek::ui::draw(&a, f)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let area = a.dialog_area(a.overlay.as_ref().unwrap());
+    assert_eq!(buffer[(area.x, area.y)].bg, buffer[(0, 0)].bg);
+    assert_eq!(buffer[(area.x + 5, area.bottom() - 2)].bg, buffer[(0, 0)].bg);
+}
+
+#[test]
+fn clicking_a_choice_answers_the_row_under_the_pointer() {
+    let mut a = app();
+    planned(&mut a, 1);
+    let area = a.dialog_area(a.overlay.as_ref().unwrap());
+    let y = (area.y..area.bottom())
+        .find(|y| frame(&a).lines().nth(usize::from(*y)).unwrap().contains("overwrite"))
+        .unwrap();
+    let fx = a.update(Msg::Mouse(Mouse::Click, area.x + 3, y));
+    assert!(matches!(fx[..], [Effect::Download { overwrite: true, .. }]));
 }

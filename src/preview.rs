@@ -52,6 +52,8 @@ pub struct Doc {
     pub raw: Vec<Line>,
     pub info: Vec<Line>,
     pub truncated: bool,
+    /// Not text: there is nothing to read in the preview.
+    pub binary: bool,
     /// Laid out for one width, so a resize must render again.
     pub fluid: bool,
     pub width: usize,
@@ -163,7 +165,7 @@ pub fn build(entry: &Entry, uri: &str, head: &Head, width: usize) -> Doc {
             vec![],
         ];
         rendered.extend(info.clone());
-        return Doc { rendered, raw: hex(bytes), info, truncated, fluid: false, width };
+        return Doc { rendered, raw: hex(bytes), info, truncated, binary: true, fluid: false, width };
     };
     let format = format_of(name, &head.content_type, &body);
     let raw = highlight(&body, syntax_for(name, &body));
@@ -176,7 +178,7 @@ pub fn build(entry: &Entry, uri: &str, head: &Head, width: usize) -> Doc {
     };
     let rendered = if body.is_empty() { vec![vec![span(Role::text_dim, "empty object")]] } else { rendered };
     let fluid = matches!(format, Format::Markdown | Format::Html);
-    Doc { rendered, raw, info, truncated, fluid, width }
+    Doc { rendered, raw, info, truncated, binary: false, fluid, width }
 }
 
 fn info(entry: &Entry, uri: &str, head: &Head) -> Vec<Line> {

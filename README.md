@@ -1,7 +1,7 @@
 # s3ek
 
-A terminal explorer for S3 and S3-compatible storage ("seek"): yazi's columns,
-vim's motions, lazygit's panels. Browse, preview and download. It never writes
+A terminal explorer for S3 and S3-compatible storage ("seek"): yazi's columns
+and vim's motions. Browse, preview and download. It never writes
 to S3.
 
 ## Install

@@ -31,9 +31,11 @@ impl Areas {
         usize::from(self.preview.width.saturating_sub(2)).max(20)
     }
 
-    pub fn overlay(&self, width: u16, height: u16) -> Rect {
+    /// A centred dialog for `rows` of content.
+    pub fn dialog(&self, width: u16, height: u16, rows: usize) -> Rect {
         let w = width.saturating_sub(4).min(84);
-        let h = height.saturating_sub(4).clamp(3, 22).min(height);
+        let wanted = u16::try_from(rows).unwrap_or(u16::MAX).saturating_add(2 + FOOTER);
+        let h = wanted.min(height.saturating_sub(4).min(22)).max(3).min(height);
         Rect::new((width - w) / 2, (height - h) / 2, w, h)
     }
 }
@@ -65,8 +67,11 @@ pub fn within(area: Rect, x: u16, y: u16) -> bool {
     area.contains((x, y).into())
 }
 
-/// Cells before the first tab name: the corner and `[2]-`.
-pub const TAB_START: usize = 5;
+/// Cells before the first tab name: the corner.
+const TAB_START: usize = 1;
+
+/// Rows at a dialog's foot: a blank and the buttons.
+pub const FOOTER: u16 = 2;
 
 pub fn tab_at(x: usize) -> Option<Tab> {
     let mut at = TAB_START;

@@ -6,7 +6,9 @@ twice.
 | Key | Action | Rule |
 |---|---|---|
 | `j` `k` `g` `G` `ctrl-d` `ctrl-u`, arrows, `Home` `End` `PageUp` `PageDown` | move | vim |
-| `h` `Backspace` / `l` `Enter` | parent / open | yazi; an object opens its preview |
+| `h` `Backspace` / `l` `Enter` | parent / open | yazi; only a text object is entered |
+| `ctrl-j` `ctrl-k` | move, in dialogs and the filter too, where letters are text | fzf |
+| `ctrl-n` `ctrl-p` | the same, in dialogs | fzf |
 | `w`, `ctrl-e` | download | vim's write; `ctrl-e` is LazyDB's export |
 | `Space`, `v` | mark, visual range | yazi, vim |
 | `y` | copy the `s3://` URI; in the log, the line | vim |
@@ -19,7 +21,6 @@ twice.
 | `z` | wrap lines | free |
 | `+` | zoom the preview | LazyGit's screen mode |
 | `c` | connections | see below |
-| `1` `2` `Tab` | focus a panel | LazyGit |
 | `ctrl-g` | go to a URI | free chord |
 | `ctrl-o` | back | vim |
 | `ctrl-t` | themes | shared vocabulary |
@@ -30,7 +31,8 @@ twice.
 
 ## Deviations
 
-- The parent column has no number: it is context and never takes focus.
+- No panel numbers and no `Tab`: the columns are one path, left to right, and
+  `h` `l` walk it. The preview takes focus only on text.
 - `[` `]` `J` `K` act on the preview from the list, as in yazi: it always shows
   the list's cursor row.
 - `c` is connections, not create: s3ek creates nothing.
@@ -46,4 +48,4 @@ twice.
 
 - Letters free: `a b d e f i m o p t u x`
 - Shifted free: `A B C E F H I M O P Q R T U V W X Y Z`
-- Chords free: `f k l n r v y`; `ctrl-u` and `ctrl-w` edit inside text input
+- Chords free: `f l n r v y`; `ctrl-u` and `ctrl-w` edit inside text input

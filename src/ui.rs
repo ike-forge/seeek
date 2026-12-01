@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use crate::app::{App, CONFLICT, Focus, Listing, Overlay, Phase, Shown, Tone, overlay_offset};
 use crate::config::Choice;
 use crate::keys::Action;
-use crate::layout::{MIN_HEIGHT, MIN_WIDTH};
+use crate::layout::{FOOTER, MIN_HEIGHT, MIN_WIDTH};
 use crate::location::Location;
 use crate::preview::Tab;
 use crate::s3::{Entry, Kind, Target};
@@ -136,7 +136,7 @@ pub fn draw(app: &App, frame: &mut Frame<'_>) {
     ui.status(areas.status);
     ui.bar(areas.bar);
     if let Some(overlay) = &app.overlay {
-        ui.overlay(overlay, areas.overlay(area.width, area.height));
+        ui.overlay(overlay, app.dialog_area(overlay));
     }
 }
 
@@ -162,20 +162,26 @@ impl Ui<'_, '_> {
 
     fn dialog(&mut self, area: Rect, title: &str) -> Rect {
         self.frame.render_widget(Clear, area);
-        let ground = match self.theme.ground {
-            crate::theme::Ground::Theme => self.theme.base().patch(self.theme.wash_ground()),
-            _ => self.theme.base(),
-        };
         let block = Block::bordered()
             .border_set(self.level.border())
             .border_style(self.fg(Role::border_focused))
-            .style(ground)
+            .style(self.theme.base())
             .title(Span::styled(
                 format!(" {title} "),
                 self.fg(Role::border_focused).add_modifier(Modifier::BOLD),
             ));
-        let inner = block.inner(area);
+        let mut inner = block.inner(area);
         self.frame.render_widget(block, area);
+        let overlay = self.app.overlay.as_ref();
+        for button in overlay.map(|o| self.app.buttons(o, area)).unwrap_or_default() {
+            let band = self.theme.wash(Role::marked_bg);
+            let line = Line::from(vec![
+                self.span(Role::shortcut, format!(" {}", button.glyph)),
+                self.span(Role::text, format!(" {} ", button.name)),
+            ]);
+            self.line(button.area, 0, line, Some(band));
+        }
+        inner.height = inner.height.saturating_sub(FOOTER);
         inner
     }
 
@@ -290,8 +296,7 @@ impl Ui<'_, '_> {
             format!("{} of {total}{more}", app.visible.len())
         };
         let mut title = vec![
-            self.span(Role::shortcut, "[1]"),
-            self.span(if focused { Role::border_focused } else { Role::text_dim }, "-Objects"),
+            self.span(if focused { Role::border_focused } else { Role::text_dim }, "Objects"),
             self.span(Role::text_faint, format!(" {count}")),
         ];
         let arrow = if app.reverse { " reversed" } else { "" };
@@ -362,7 +367,7 @@ impl Ui<'_, '_> {
         }
         let app = self.app;
         let focused = self.focused(Focus::Preview);
-        let mut title = vec![self.span(Role::shortcut, "[2]"), self.span(Role::text_dim, "-")];
+        let mut title = vec![];
         for (i, tab) in Tab::ALL.into_iter().enumerate() {
             if i > 0 {
                 title.push(self.span(Role::text_faint, " - "));
@@ -557,15 +562,13 @@ impl Ui<'_, '_> {
                 self.choices(Self::below(inner, 1), *cursor, rows);
             }
             Overlay::Themes { cursor, .. } => {
-                let inner = self.dialog(area, "Theme: enter keeps, esc restores");
+                let inner = self.dialog(area, "Theme");
                 let rows =
                     app.themes.iter().map(|t| Line::from(self.span(Role::text, t.0.as_str()))).collect();
                 self.choices(inner, *cursor, rows);
             }
             Overlay::Connections { input, cursor } => {
-                let title =
-                    if app.choosing { "Connect to: enter connects, esc quits" } else { "Connections" };
-                let inner = self.dialog(area, title);
+                let inner = self.dialog(area, "Connection");
                 self.input(inner, "> ", input);
                 let choices = app.connection_rows(&input.text);
                 if choices.is_empty() {
@@ -590,17 +593,14 @@ impl Ui<'_, '_> {
                 self.choices(Self::below(inner, 1), *cursor, rows);
             }
             Overlay::Goto(input) => {
-                let inner = self.dialog(Self::short(area, 4), "Go to bucket or prefix");
+                let inner = self.dialog(area, "Go to bucket or prefix");
                 self.input(inner, "", input);
-                let line =
-                    Line::from(self.span(Role::text_dim, " s3://bucket/prefix/   enter: go   esc: cancel"));
-                self.line(inner, 1, line, None);
             }
             Overlay::Download { input, targets, error, hints } => {
                 self.download(area, input, targets, error.as_deref(), hints)
             }
             Overlay::Conflict { plan, cursor, .. } => {
-                let inner = self.dialog(Self::short(area, 9), "Files exist");
+                let inner = self.dialog(area, "Files exist");
                 let text = format!("{} of {} files already exist in", plan.conflicts, plan.items.len());
                 self.line(inner, 0, Line::from(self.span(Role::warning, text)), None);
                 let dest = self.level.cut(&clean(&plan.dest.to_string_lossy()), usize::from(inner.width));
@@ -613,19 +613,13 @@ impl Ui<'_, '_> {
                 self.choices(Self::below(inner, 4), *cursor, rows);
             }
             Overlay::Quit => {
-                let inner = self.dialog(Self::short(area, 5), "Quit");
+                let inner = self.dialog(area, "Quit");
                 let text =
                     format!("{} download(s) still running; unfinished files are discarded.", app.jobs.len());
                 self.line(inner, 0, Line::from(self.span(Role::warning, text)), None);
-                self.line(
-                    inner,
-                    2,
-                    Line::from(self.span(Role::text_dim, "y: quit   enter, esc: stay")),
-                    None,
-                );
             }
             Overlay::Log { cursor } => {
-                let inner = self.dialog(area, "Command log: y copies the line");
+                let inner = self.dialog(area, "Command log");
                 if app.log.is_empty() {
                     self.wrapped(inner, "Nothing ran yet.", Role::text_dim);
                 }
@@ -645,7 +639,7 @@ impl Ui<'_, '_> {
                 self.choices(inner, *cursor, rows);
             }
             Overlay::Diagnostics { scroll } => {
-                let inner = self.dialog(area, "Configuration: esc continues");
+                let inner = self.dialog(area, "Configuration");
                 let notes: Vec<String> = app.diagnostics.iter().skip(*scroll).map(|n| clean(n)).collect();
                 if notes.is_empty() {
                     self.wrapped(inner, "No problems.", Role::text_dim);
@@ -654,11 +648,6 @@ impl Ui<'_, '_> {
                 }
             }
         }
-    }
-
-    fn short(area: Rect, height: u16) -> Rect {
-        let height = height.min(area.height);
-        Rect { y: area.y + (area.height - height) / 2, height, ..area }
     }
 
     fn download(
@@ -670,7 +659,7 @@ impl Ui<'_, '_> {
         hints: &[String],
     ) {
         let app = self.app;
-        let inner = self.dialog(Self::short(area, 12), "Download");
+        let inner = self.dialog(area, "Download");
         let room = usize::from(inner.width).saturating_sub(1);
         let objects = targets.iter().filter(|t| t.kind == Kind::Object).count();
         let bytes = size(targets.iter().map(|t| t.size).sum());
@@ -682,10 +671,8 @@ impl Ui<'_, '_> {
         let what = self.level.cut(&clean(&what), room);
         self.line(inner, 0, Line::from(self.span(Role::text_dim, format!(" {what}"))), None);
         self.input(Self::below(inner, 2), "to: ", input);
-        let keys = " enter: download   tab: complete   ctrl-u: clear   esc: cancel";
-        self.line(inner, 4, Line::from(self.span(Role::text_faint, keys)), None);
         if let Some(error) = error {
-            self.line(inner, 6, Line::from(self.span(Role::error, format!(" {error}"))), None);
+            self.line(inner, 4, Line::from(self.span(Role::error, format!(" {error}"))), None);
         } else if hints.is_empty() {
             for (i, command) in app.download_commands(targets, &input.text).iter().take(4).enumerate() {
                 let text = self.level.cut(&clean(&format!("$ {command}")), room);

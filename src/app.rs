@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use ratatui::layout::Rect;
+
 use crate::config::{Choice, Config, Connection, Credentials};
 use crate::fuzzy::Fuzzy;
 use crate::keys::{Action, Key, Keymap, SPECS, Spec, spec_of};
@@ -111,6 +113,14 @@ pub enum Overlay {
     Quit,
     Log { cursor: usize },
     Diagnostics { scroll: usize },
+}
+
+#[derive(Debug, Clone)]
+pub struct Button {
+    pub key: Key,
+    pub glyph: &'static str,
+    pub name: &'static str,
+    pub area: Rect,
 }
 
 pub const CONFLICT: [&str; 3] = ["cancel", "skip existing", "overwrite"];
@@ -672,6 +682,10 @@ impl App {
                 self.cache.remove(0);
             }
         }
+        if self.focus == Focus::Preview && !self.readable() {
+            self.focus_objects(fx);
+            self.say(Tone::Info, "no text to read here");
+        }
         self.relayout(fx);
     }
 
@@ -893,9 +907,11 @@ impl App {
                 self.say(Tone::Info, if self.wrap { "wrapping lines" } else { "cutting long lines" });
             }
             Action::Zoom => {
-                self.zoom = !self.zoom;
                 if self.zoom {
+                    self.zoom = false;
+                } else {
                     self.focus_preview(fx);
+                    self.zoom = self.focus == Focus::Preview;
                 }
                 self.relayout(fx);
                 self.follow();
@@ -909,12 +925,6 @@ impl App {
                 let conn = self.config.connection();
                 fx.push(Effect::Profiles { epoch: self.epoch, conn });
             }
-            Action::FocusObjects => self.focus_objects(fx),
-            Action::FocusPreview => self.focus_preview(fx),
-            Action::NextPanel | Action::PrevPanel => match self.focus {
-                Focus::Objects => self.focus_preview(fx),
-                Focus::Preview => self.focus_objects(fx),
-            },
             Action::Themes => {
                 self.overlay = Some(Overlay::Themes { cursor: self.theme, before: self.theme });
             }
@@ -946,7 +956,20 @@ impl App {
         self.relayout(fx);
     }
 
+    /// Only text has something to go into; while it loads, it may turn out to be.
+    fn readable(&self) -> bool {
+        match self.preview.as_ref().map(|p| &p.shown) {
+            Some(Shown::Ready { doc, .. }) => !doc.binary,
+            Some(Shown::Loading) => true,
+            Some(Shown::Failed(_)) | None => false,
+        }
+    }
+
     fn focus_preview(&mut self, fx: &mut Vec<Effect>) {
+        if !self.readable() {
+            self.say(Tone::Info, "no text to read here");
+            return;
+        }
         self.focus = Focus::Preview;
         self.marks.clear();
         self.anchor = None;
@@ -1003,11 +1026,11 @@ impl App {
         let objects = self.focus == Focus::Objects;
         match action {
             Action::Download | Action::Yank if self.selection().is_empty() => Some("nothing selected"),
-            Action::Mark | Action::Visual if !objects => Some("needs the objects panel: press 1"),
+            Action::Mark | Action::Visual if !objects => Some("leave the preview first: press h"),
             Action::Back if self.history.is_empty() => Some("no earlier location"),
             Action::Parent if objects && self.at.is_root() => Some("already at the list of buckets"),
             Action::Next | Action::Prev if self.matches.is_empty() => {
-                Some("no search matches: focus the preview and press /")
+                Some("no search matches: open a text object and press /")
             }
             Action::Cancel if self.jobs.is_empty() => Some("no download is running"),
             _ => None,
@@ -1097,6 +1120,12 @@ impl App {
     }
 
     fn overlay_key(&mut self, mut overlay: Overlay, key: Key, fx: &mut Vec<Effect>) {
+        // The letters are text in most dialogs.
+        let key = match key {
+            Key::Ctrl('j' | 'n') => Key::Down,
+            Key::Ctrl('k' | 'p') => Key::Up,
+            key => key,
+        };
         let step = |cursor: usize, len: usize| match key {
             Key::Down | Key::Tab => (cursor + 1).min(len.saturating_sub(1)),
             Key::Up | Key::BackTab => cursor.saturating_sub(1),
@@ -1352,8 +1381,8 @@ impl App {
                 self.rearrange(fx);
             }
             Key::Enter => self.filtering = false,
-            Key::Down => self.step(self.cursor + 1, fx),
-            Key::Up => self.step(self.cursor.saturating_sub(1), fx),
+            Key::Down | Key::Ctrl('j') => self.step(self.cursor + 1, fx),
+            Key::Up | Key::Ctrl('k') => self.step(self.cursor.saturating_sub(1), fx),
             _ => {
                 if edit(&mut self.filter, key) {
                     self.rearrange(fx);
@@ -1410,12 +1439,12 @@ impl App {
     fn mouse(&mut self, kind: &Mouse, x: u16, y: u16, fx: &mut Vec<Effect>) {
         let areas = self.areas();
         if let Some(overlay) = self.overlay.take() {
-            let area = areas.overlay(self.size.0, self.size.1);
+            let area = self.dialog_area(&overlay);
             match kind {
                 Mouse::ScrollDown => self.overlay_key(overlay, Key::Down, fx),
                 Mouse::ScrollUp => self.overlay_key(overlay, Key::Up, fx),
                 _ if !layout::within(area, x, y) => self.overlay_key(overlay, Key::Esc, fx),
-                _ => self.overlay_click(overlay, area, y, fx),
+                _ => self.overlay_click(overlay, area, x, y, fx),
             }
             return;
         }
@@ -1441,9 +1470,9 @@ impl App {
                 let tab = (y == areas.preview.y)
                     .then(|| layout::tab_at(usize::from(x - areas.preview.x)))
                     .flatten();
-                self.focus_preview(fx);
-                if let Some(tab) = tab {
-                    self.set_tab(tab, fx);
+                match tab {
+                    Some(tab) => self.set_tab(tab, fx),
+                    None => self.focus_preview(fx),
                 }
             }
             Mouse::Click | Mouse::Double if layout::within(areas.parent, x, y) => {
@@ -1458,19 +1487,65 @@ impl App {
         }
     }
 
+    pub fn dialog_area(&self, overlay: &Overlay) -> Rect {
+        let rows = match overlay {
+            Overlay::Palette { .. } | Overlay::Log { .. } | Overlay::Diagnostics { .. } => usize::MAX,
+            Overlay::Themes { .. } => self.themes.len(),
+            // Unfiltered, so that typing does not resize it.
+            Overlay::Connections { .. } => 1 + self.connection_rows("").len().max(2),
+            Overlay::Goto(_) => 1,
+            Overlay::Download { .. } => 8,
+            Overlay::Conflict { .. } => 7,
+            Overlay::Quit => 1,
+        };
+        self.areas().dialog(self.size.0, self.size.1, rows)
+    }
+
+    /// Right-aligned on the dialog's last row; those that do not fit are left out.
+    pub fn buttons(&self, overlay: &Overlay, area: Rect) -> Vec<Button> {
+        let wanted: &[(Key, &str)] = match overlay {
+            Overlay::Palette { .. } => &[(Key::Enter, "Run")],
+            Overlay::Themes { .. } => &[(Key::Enter, "Apply")],
+            Overlay::Connections { .. } => &[(Key::Enter, "Connect")],
+            Overlay::Goto(_) => &[(Key::Enter, "Go")],
+            Overlay::Download { .. } => &[(Key::Enter, "Download"), (Key::Tab, "Complete path")],
+            Overlay::Conflict { .. } => &[(Key::Enter, "Confirm")],
+            Overlay::Quit => &[(Key::Enter, "Stay"), (Key::Char('y'), "Quit")],
+            Overlay::Log { .. } => &[(Key::Char('y'), "Copy")],
+            Overlay::Diagnostics { .. } => &[(Key::Enter, "Continue")],
+        };
+        if area.height < 3 + layout::FOOTER {
+            return vec![];
+        }
+        let mut right = area.right().saturating_sub(2);
+        let mut out = vec![];
+        for (key, name) in wanted {
+            let glyph = match key {
+                Key::Enter if self.config.get("glyphs") == "ascii" => "enter",
+                Key::Enter => "⏎",
+                Key::Tab => "tab",
+                _ => "y",
+            };
+            let width = u16::try_from(text::width(glyph) + name.len() + 3).unwrap_or(0);
+            let Some(x) = right.checked_sub(width).filter(|x| *x > area.x) else { break };
+            out.push(Button { key: *key, glyph, name, area: Rect::new(x, area.bottom() - 2, width, 1) });
+            right = x.saturating_sub(2);
+        }
+        out
+    }
+
     /// List overlays draw one input row, then rows from `overlay_offset`.
-    fn overlay_click(
-        &mut self,
-        mut overlay: Overlay,
-        area: ratatui::layout::Rect,
-        y: u16,
-        fx: &mut Vec<Effect>,
-    ) {
+    fn overlay_click(&mut self, mut overlay: Overlay, area: Rect, x: u16, y: u16, fx: &mut Vec<Effect>) {
         let Some(row) = y.checked_sub(area.y + 1).map(usize::from) else {
             self.overlay = Some(overlay);
             return;
         };
-        let rows = usize::from(area.height.saturating_sub(2));
+        let button = self.buttons(&overlay, area).into_iter().find(|b| layout::within(b.area, x, y));
+        if let Some(button) = button {
+            self.overlay_key(overlay, button.key, fx);
+            return;
+        }
+        let rows = usize::from(area.height.saturating_sub(2 + layout::FOOTER));
         let picked = match &mut overlay {
             Overlay::Palette { input, cursor } => {
                 let len = self.palette_rows(&input.text).len();
@@ -1707,7 +1782,7 @@ impl App {
 }
 
 /// Chords a text field uses itself.
-const EDITING: &[char] = &['u', 'w'];
+const EDITING: &[char] = &['u', 'w', 'j', 'k'];
 
 /// True when the text changed.
 fn edit(input: &mut Input, key: Key) -> bool {

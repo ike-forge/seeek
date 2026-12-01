@@ -51,10 +51,6 @@ pub enum Action {
     Zoom,
     Goto,
     Connections,
-    FocusObjects,
-    FocusPreview,
-    NextPanel,
-    PrevPanel,
     Themes,
     Log,
     Diagnostics,
@@ -108,7 +104,7 @@ pub const SPECS: &[Spec] = &[
         &["l", "enter", "right"],
         "open",
         "Objects",
-        "enter the bucket or prefix, or read the preview",
+        "enter the bucket or prefix, or read a text object",
     )),
     fixed(spec(Action::Parent, "parent", &["h", "left", "backspace"], "parent", "Objects", "up one level")),
     spec(Action::Mark, "mark", &["space"], "mark", "Objects", "select or unselect this entry"),
@@ -154,12 +150,8 @@ pub const SPECS: &[Spec] = &[
     spec(Action::Themes, "themes", &["ctrl-t"], "change theme", "Global", "colours, light and dark"),
     spec(Action::Log, "log", &["L"], "command log", "Global", "aws CLI equivalents of what ran, and errors"),
     spec(Action::Diagnostics, "diagnostics", &["D"], "diagnostics", "Global", "configuration problems"),
-    fixed(spec(Action::FocusObjects, "focus_objects", &["1"], "focus objects", "Global", "panel 1")),
-    fixed(spec(Action::FocusPreview, "focus_preview", &["2"], "focus preview", "Global", "panel 2")),
-    fixed(spec(Action::NextPanel, "next_panel", &["tab"], "next panel", "Global", "cycle focus")),
-    fixed(spec(Action::PrevPanel, "prev_panel", &["backtab"], "previous panel", "Global", "cycle focus")),
-    fixed(spec(Action::Down, "down", &["j", "down"], "down", "Motion", "next row or line")),
-    fixed(spec(Action::Up, "up", &["k", "up"], "up", "Motion", "previous row or line")),
+    fixed(spec(Action::Down, "down", &["j", "down", "ctrl-j"], "down", "Motion", "next row or line")),
+    fixed(spec(Action::Up, "up", &["k", "up", "ctrl-k"], "up", "Motion", "previous row or line")),
     fixed(spec(Action::Bottom, "bottom", &["G", "end"], "last", "Motion", "bottom")),
     fixed(spec(Action::Top, "top", &["g", "home"], "first", "Motion", "top")),
     fixed(spec(Action::HalfDown, "half_down", &["ctrl-d", "pagedown"], "half page down", "Motion", "")),
@@ -170,7 +162,7 @@ pub const SPECS: &[Spec] = &[
         &["esc"],
         "cancel",
         "Global",
-        "leave the filter, selection or panel",
+        "leave the filter, selection or preview",
     )),
     fixed(spec(Action::Palette, "palette", &["?", "ctrl-p"], "commands", "Global", "command palette, help")),
     fixed(spec(Action::Quit, "quit", &["q"], "quit", "Global", "asks while downloads run")),
@@ -210,7 +202,7 @@ pub fn parse(text: &str) -> Option<Key> {
 }
 
 /// Keys the terminal or multiplexer owns, and those that arrive as another key.
-const RESERVED: &[char] = &['a', 'b', 's', 'q', 'z', 'i', 'm', 'h', 'j', '['];
+const RESERVED: &[char] = &['a', 'b', 's', 'q', 'z', 'i', 'm', 'h', '['];
 
 #[derive(Debug, Clone)]
 pub struct Keymap {

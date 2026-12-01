@@ -42,7 +42,7 @@ macro_rules! roles {
 }
 
 roles! {
-    background, surface, selection, marked_bg, match_bg, border, border_focused,
+    background, selection, marked_bg, match_bg, border, border_focused,
     text, text_dim, text_faint, accent, shortcut, success, warning, error, info,
     bucket, prefix, object, marked,
     keyword, string, number, comment, function, heading, link,
@@ -50,7 +50,6 @@ roles! {
 
 const SEEK_DARK: Palette = Palette {
     background: 0x141b22,
-    surface: 0x1a232c,
     selection: 0x2a3b4c,
     marked_bg: 0x22303c,
     match_bg: 0x4a3d14,
@@ -80,7 +79,6 @@ const SEEK_DARK: Palette = Palette {
 
 const SEEK_LIGHT: Palette = Palette {
     background: 0xf7fafb,
-    surface: 0xeff4f6,
     selection: 0xdbe9ef,
     marked_bg: 0xe8f1f4,
     match_bg: 0xf7ebbd,
@@ -112,7 +110,7 @@ const SEEK_LIGHT: Palette = Palette {
 const fn catppuccin(c: [u32; 16]) -> Palette {
     let [
         base,
-        mantle,
+        _,
         surface0,
         surface1,
         overlay1,
@@ -130,7 +128,6 @@ const fn catppuccin(c: [u32; 16]) -> Palette {
     ] = c;
     Palette {
         background: base,
-        surface: mantle,
         selection: surface1,
         marked_bg: surface0,
         match_bg: surface1,
@@ -179,7 +176,6 @@ const MOCHA: Palette = catppuccin([
 const fn solarized(base: u32, highlight: u32, text: u32, dim: u32, faint: u32) -> Palette {
     Palette {
         background: base,
-        surface: highlight,
         selection: highlight,
         marked_bg: highlight,
         match_bg: highlight,
@@ -210,7 +206,6 @@ const fn solarized(base: u32, highlight: u32, text: u32, dim: u32, faint: u32) -
 
 const DRACULA: Palette = Palette {
     background: 0x282a36,
-    surface: 0x282a36,
     selection: 0x44475a,
     marked_bg: 0x44475a,
     match_bg: 0x44475a,
@@ -335,10 +330,6 @@ impl Theme {
         Style::new().fg(self.color(self.palette.get(role)))
     }
 
-    pub fn wash_ground(&self) -> Style {
-        Style::new().bg(self.color(self.palette.surface))
-    }
-
     /// Background only, so a row keeps its colours. Without colour, reversed.
     pub fn wash(&self, role: Role) -> Style {
         if self.depth == Depth::None {
@@ -369,7 +360,7 @@ mod tests {
 
     #[test]
     fn own_themes_read_on_every_ground() {
-        const GROUNDS: [&str; 5] = ["background", "surface", "selection", "marked_bg", "match_bg"];
+        const GROUNDS: [&str; 4] = ["background", "selection", "marked_bg", "match_bg"];
         for (name, p) in OWN {
             for (role, color) in p.all() {
                 for (ground, under) in p.all().into_iter().filter(|g| GROUNDS.contains(&g.0)) {
