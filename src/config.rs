@@ -183,6 +183,16 @@ impl Config {
         self.get(key).parse().ok().or_else(|| find(key)?.default.parse().ok()).unwrap_or(1)
     }
 
+    /// Connections are defined, and nothing says which to use.
+    pub fn undecided(&self) -> bool {
+        !self.connections.is_empty()
+            && self.get("connection").is_empty()
+            && SETTINGS
+                .iter()
+                .filter(|s| s.scope == Scope::Connection)
+                .all(|s| self.layer(s.key) == Layer::Default)
+    }
+
     pub fn connection(&self) -> Connection {
         Connection::build(self.get("connection"), |key| self.get(key), |key| self.layer(key))
     }

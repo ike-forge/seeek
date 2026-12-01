@@ -407,3 +407,52 @@ fn the_log_opens_on_its_last_command_and_copies_it() {
     let line = a.log[cursor].1.clone();
     assert!(matches!(&keys(&mut a, "y")[..], [Effect::Yank(text)] if *text == line));
 }
+
+fn asked(top: &str, location: Option<&str>) -> (App, Vec<Effect>) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.toml");
+    let body = "[connections.one]\nendpoint='http://one'\n[connections.two]\nendpoint='http://two'\n";
+    std::fs::write(&path, format!("{top}\n{body}")).unwrap();
+    start(Boot {
+        config: Config::load(&Sources { explicit: Some(path), ..Sources::default() }).unwrap(),
+        location: location.map(Location::parse),
+        depth: Depth::True,
+        size: (120, 30),
+        home: None,
+        cwd: "/w".into(),
+    })
+}
+
+#[test]
+fn an_open_choice_of_connection_is_asked_before_anything_is_contacted() {
+    let (mut a, fx) = asked("", Some("b/p/"));
+    assert!(matches!(fx[..], [Effect::Profiles { .. }]), "{fx:?}");
+    assert!(frame(&a).contains("http://two"));
+    let fx = a.update(Msg::Key(Key::Down));
+    assert!(fx.is_empty());
+    let fx = a.update(Msg::Key(Key::Enter));
+    assert!(matches!(&fx[0], Effect::Connect { conn, .. } if conn.endpoint == "http://two"));
+    assert_eq!(a.at.uri(), "s3://b/p/");
+    a.act(Action::Connections);
+    a.update(Msg::Key(Key::Esc));
+    assert!(!a.quit);
+
+    let (mut a, _) = asked("", None);
+    assert!(a.update(Msg::Key(Key::Esc)).is_empty() && a.quit);
+}
+
+#[test]
+fn a_decided_connection_is_not_asked_for() {
+    for top in ["connection='one'", "profile='p'", "endpoint='http://x'"] {
+        let (a, fx) = asked(top, None);
+        assert!(!a.choosing && matches!(fx[0], Effect::Connect { .. }), "{top}");
+    }
+}
+
+#[test]
+fn diagnostics_come_before_the_question() {
+    let (mut a, _) = asked("nope=1", None);
+    assert!(matches!(a.overlay, Some(Overlay::Diagnostics { .. })));
+    a.update(Msg::Key(Key::Esc));
+    assert!(!a.quit && matches!(a.overlay, Some(Overlay::Connections { .. })));
+}

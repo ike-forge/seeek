@@ -33,6 +33,8 @@ s3ek --config=./minio.toml
   highlighted, gzip looked into, a hex dump for the rest. `[` and `]` switch
   between Preview, Raw and Info.
 - **Connections** (`c`): switch between AWS profiles and configured connections.
+  Asked at startup when `[connections.*]` exist and neither `connection` nor any
+  connection setting is given; nothing is contacted before the answer.
 - **Command log** (`L`): the `aws` command line equivalent of what ran.
 
 ## Configuration

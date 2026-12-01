@@ -247,6 +247,9 @@ pub struct App {
     pub searching: bool,
     pub matches: Vec<usize>,
     pub overlay: Option<Overlay>,
+    /// The connection is still to be picked; nothing is contacted until then.
+    pub choosing: bool,
+    wanted: Option<Location>,
     pub jobs: Vec<Job>,
     pub profiles: Vec<String>,
     pub toast: Option<Toast>,
@@ -280,6 +283,8 @@ pub fn start(boot: Boot) -> (App, Vec<Effect>) {
         0
     });
     let conn = config.connection();
+    let choosing = config.undecided();
+    let wanted = location.clone().filter(|_| choosing);
     let at = location.unwrap_or_else(|| Location::new(&conn.bucket, &conn.prefix));
     let mut app = App {
         sort: Sort::parse(config.get("sort")),
@@ -316,6 +321,8 @@ pub fn start(boot: Boot) -> (App, Vec<Effect>) {
         searching: false,
         matches: vec![],
         overlay: (!notes.is_empty()).then_some(Overlay::Diagnostics { scroll: 0 }),
+        choosing,
+        wanted,
         jobs: vec![],
         profiles: vec![],
         toast: None,
@@ -328,8 +335,14 @@ pub fn start(boot: Boot) -> (App, Vec<Effect>) {
         home,
         cwd,
     };
-    let mut fx = vec![Effect::Connect { epoch: 1, conn }];
-    app.enter(at, &mut fx);
+    let mut fx = vec![];
+    if app.choosing {
+        fx.push(Effect::Profiles { epoch: 1, conn });
+        app.prompt();
+    } else {
+        fx.push(Effect::Connect { epoch: 1, conn });
+        app.enter(at, &mut fx);
+    }
     (app, fx)
 }
 
@@ -728,7 +741,15 @@ impl App {
         }
     }
 
+    /// Until a connection is picked, its picker is all there is; diagnostics go first.
+    fn prompt(&mut self) {
+        if self.choosing && self.overlay.is_none() {
+            self.overlay = Some(Overlay::Connections { input: Input::default(), cursor: 0 });
+        }
+    }
+
     fn connect(&mut self, conn: Connection, fx: &mut Vec<Effect>) {
+        self.choosing = false;
         self.epoch += 1;
         self.conn = conn.clone();
         self.listings.clear();
@@ -738,7 +759,8 @@ impl App {
         self.preview = None;
         self.say(Tone::Info, format!("connection: {}", conn.label()));
         fx.push(Effect::Connect { epoch: self.epoch, conn: conn.clone() });
-        self.enter(Location::new(&conn.bucket, &conn.prefix), fx);
+        let at = self.wanted.take().unwrap_or_else(|| Location::new(&conn.bucket, &conn.prefix));
+        self.enter(at, fx);
     }
 
     fn close(&mut self, job: u64) {
@@ -1119,7 +1141,10 @@ impl App {
                 self.theme = *cursor;
             }
             Overlay::Connections { input, cursor } => match key {
-                Key::Esc => return,
+                Key::Esc => {
+                    self.quit |= self.choosing;
+                    return;
+                }
                 Key::Enter => {
                     if let Some(choice) = self.connection_rows(&input.text).get(*cursor) {
                         let conn = self.config.pick(choice);
@@ -1592,6 +1617,7 @@ impl App {
             Msg::Note(tone, text) => self.say(tone, text),
             _ => {}
         }
+        self.prompt();
         fx
     }
 

@@ -194,7 +194,7 @@ impl Ui<'_, '_> {
 
     fn header(&mut self, area: Rect) {
         let app = self.app;
-        let conn = clean(&app.conn.label());
+        let conn = if app.choosing { "not connected".into() } else { clean(&app.conn.label()) };
         let uri = clean(&app.at.uri());
         let room = usize::from(area.width).saturating_sub(2);
         let conn = self.level.cut(&conn, room / 3);
@@ -328,7 +328,9 @@ impl Ui<'_, '_> {
 
     fn vacant(&mut self, area: Rect, listing: &Listing, at: &Location) {
         let key = |a| self.app.keymap.label(a).to_owned();
-        let (text, role) = if let Some(error) = &listing.error {
+        let (text, role) = if self.app.choosing {
+            ("Not connected.".into(), Role::text_dim)
+        } else if let Some(error) = &listing.error {
             let hint = if error.denied() && at.is_root() {
                 format!("These credentials cannot list buckets. {} opens one by name.", key(Action::Goto))
             } else {
@@ -560,7 +562,9 @@ impl Ui<'_, '_> {
                 self.choices(inner, *cursor, rows);
             }
             Overlay::Connections { input, cursor } => {
-                let inner = self.dialog(area, "Connections");
+                let title =
+                    if app.choosing { "Connect to: enter connects, esc quits" } else { "Connections" };
+                let inner = self.dialog(area, title);
                 self.input(inner, "> ", input);
                 let choices = app.connection_rows(&input.text);
                 if choices.is_empty() {
@@ -577,7 +581,8 @@ impl Ui<'_, '_> {
                         };
                         Line::from(vec![
                             self.span(Role::text_faint, format!("{kind:<12} ")),
-                            self.span(Role::text, clean(name)),
+                            self.span(Role::text, format!("{:<24} ", clean(name))),
+                            self.span(Role::text_dim, clean(&app.config.pick(c).endpoint)),
                         ])
                     })
                     .collect();
