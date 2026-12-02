@@ -555,10 +555,19 @@ impl App {
 
     /// Recomputes what is shown, keeping the cursor on `key`.
     fn arrange(&mut self, key: Option<&str>) {
-        let (sort, reverse) = (self.sort, self.reverse);
-        let query = self.filter.text.to_lowercase();
         let empty = Listing::default();
         let listing = self.listings.get(&self.at).unwrap_or(&empty);
+        let visible = self.shown(listing, &self.filter.text);
+        let found = key.and_then(|k| visible.iter().position(|i| listing.entries[*i].key == k));
+        self.cursor = found.unwrap_or(self.cursor).min(visible.len().saturating_sub(1));
+        self.visible = visible;
+        self.follow();
+    }
+
+    /// Indices of `listing` that pass `filter`, in the current order.
+    fn shown(&self, listing: &Listing, filter: &str) -> Vec<usize> {
+        let (sort, reverse) = (self.sort, self.reverse);
+        let query = filter.to_lowercase();
         let mut visible: Vec<usize> = (0..listing.entries.len())
             .filter(|i| query.is_empty() || listing.entries[*i].name.to_lowercase().contains(&query))
             .collect();
@@ -572,10 +581,16 @@ impl App {
             .then_with(|| a.key.cmp(&b.key));
             a.kind.cmp(&b.kind).then(if reverse { order.reverse() } else { order })
         });
-        let found = key.and_then(|k| visible.iter().position(|i| listing.entries[*i].key == k));
-        self.cursor = found.unwrap_or(self.cursor).min(visible.len().saturating_sub(1));
-        self.visible = visible;
-        self.follow();
+        visible
+    }
+
+    /// The parent column: its entries as the parent was left, and that filter.
+    pub fn parent_rows(&self) -> Option<(Vec<&Entry>, &str)> {
+        let up = self.at.parent()?;
+        let listing = self.listings.get(&up)?;
+        let filter = self.views.get(&up).map_or("", |v| v.filter.as_str());
+        let rows = self.shown(listing, filter).into_iter().map(|i| &listing.entries[i]).collect();
+        Some((rows, filter))
     }
 
     fn follow(&mut self) {

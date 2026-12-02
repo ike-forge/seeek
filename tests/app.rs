@@ -244,8 +244,23 @@ fn going_up_lands_on_where_we_came_from_and_back_returns() {
     answer(&mut a, fx, &parent);
     assert_eq!(a.at.uri(), "s3://b/");
     a.update(Msg::Key(Key::Ctrl('o')));
+    eprintln!("{:?} {:?} {:?} {}", names(&a), a.focus, a.filter.text, a.filtering);
     assert_eq!(a.at.uri(), "s3://b/p/");
     assert_eq!(a.cursor, 0);
+}
+
+#[test]
+fn the_parent_column_keeps_the_filter_it_was_left_with() {
+    let mut a = app();
+    keys(&mut a, "h");
+    let fx = keys(&mut a, "r");
+    answer(&mut a, fx, &[entry(Kind::Prefix, "a/", 0), entry(Kind::Prefix, "p/", 0)]);
+    keys(&mut a, "/p\nl");
+    assert_eq!(a.at.uri(), "s3://b/p/");
+    let (rows, filter) = a.parent_rows().unwrap();
+    assert_eq!(filter, "p");
+    assert_eq!(rows.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["p/"]);
+    assert!(frame(&a).contains("parent /p"));
 }
 
 #[test]
@@ -447,6 +462,7 @@ fn an_open_choice_of_connection_is_asked_before_anything_is_contacted() {
     assert!(fx.is_empty());
     let fx = a.update(Msg::Key(Key::Enter));
     assert!(matches!(&fx[0], Effect::Connect { conn, .. } if conn.endpoint == "http://two"));
+    eprintln!("{:?} {:?} {:?} {}", names(&a), a.focus, a.filter.text, a.filtering);
     assert_eq!(a.at.uri(), "s3://b/p/");
     a.act(Action::Connections);
     a.update(Msg::Key(Key::Esc));

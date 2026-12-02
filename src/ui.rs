@@ -263,10 +263,12 @@ impl Ui<'_, '_> {
             self.panel(area, Line::default(), false);
             return;
         };
-        let title = if up.is_root() { "buckets" } else { "parent" };
-        let inner = self.panel(area, Line::from(self.span(Role::text_dim, title)), false);
-        let empty = Listing::default();
-        let entries = &app.listings.get(&up).unwrap_or(&empty).entries;
+        let (entries, filter) = app.parent_rows().unwrap_or_default();
+        let mut title = vec![self.span(Role::text_dim, if up.is_root() { "buckets" } else { "parent" })];
+        if !filter.is_empty() {
+            title.push(self.span(Role::text_faint, format!(" /{}", clean(filter))));
+        }
+        let inner = self.panel(area, Line::from(title), false);
         let at = entries.iter().position(|e| e.key == app.at.key_in_parent());
         let rows = usize::from(inner.height);
         let offset = overlay_offset(at.unwrap_or(0), rows);
