@@ -367,6 +367,17 @@ impl Ui<'_, '_> {
         }
         let app = self.app;
         let focused = self.focused(Focus::Preview);
+        if app.preview.is_none() {
+            // A folder: its contents, no tabs.
+            let mut title = vec![self.span(Role::text_dim, "Contents")];
+            let at = app.entry().and_then(|e| App::child(&app.at, e));
+            if let Some(listing) = at.and_then(|at| app.listings.get(&at)).filter(|l| !l.loading) {
+                title.push(self.span(Role::text_faint, format!(" {}", listing.entries.len())));
+            }
+            let inner = self.panel(area, Line::from(title), focused);
+            self.child(inner);
+            return;
+        }
         let mut title = vec![];
         for (i, tab) in Tab::ALL.into_iter().enumerate() {
             if i > 0 {
@@ -403,7 +414,7 @@ impl Ui<'_, '_> {
                     self.line(inner, y as u16, Line::from(spans), wash);
                 }
             }
-            None => self.child(inner),
+            None => {}
         }
     }
 

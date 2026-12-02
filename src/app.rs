@@ -940,11 +940,12 @@ impl App {
                 let by = (self.areas().preview_rows() / 2).max(1);
                 self.scroll_to(self.scroll.saturating_sub(by));
             }
-            Action::NextTab | Action::PrevTab => {
+            Action::NextTab | Action::PrevTab if self.preview.is_some() => {
                 let at = Tab::ALL.iter().position(|t| *t == self.tab).unwrap_or(0);
                 let by = if action == Action::NextTab { 1 } else { 2 };
                 self.set_tab(Tab::ALL[(at + by) % 3], fx);
             }
+            Action::NextTab | Action::PrevTab => {}
             Action::Next => self.next_match(true),
             Action::Prev => self.next_match(false),
             Action::Wrap => {
@@ -1507,7 +1508,7 @@ impl App {
                 }
             }
             Mouse::Click | Mouse::Double if preview => {
-                let tab = (y == areas.preview.y)
+                let tab = (y == areas.preview.y && self.preview.is_some())
                     .then(|| layout::tab_at(usize::from(x - areas.preview.x)))
                     .flatten();
                 match tab {
@@ -1622,7 +1623,10 @@ impl App {
             actions.extend([Action::NextTab, Action::Wrap, Action::Zoom, Action::Download]);
         } else if self.entry().is_some() {
             actions.extend([Action::Download, Action::Yank, Action::Mark, Action::Visual]);
-            actions.extend([Action::Sort, Action::NextTab]);
+            actions.push(Action::Sort);
+            if self.preview.is_some() {
+                actions.push(Action::NextTab);
+            }
         }
         if !self.jobs.is_empty() {
             actions.insert(0, Action::Cancel);

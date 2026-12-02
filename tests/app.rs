@@ -343,6 +343,8 @@ fn the_mouse_selects_opens_and_runs_the_bar() {
     assert!(matches!(a.overlay, Some(Overlay::Download { .. })));
     a.update(Msg::Mouse(Mouse::Click, 0, 0));
     assert!(a.overlay.is_none());
+    let fx = a.update(Msg::Mouse(Mouse::Click, objects.x + 3, objects.y + 3));
+    run(&mut a, fx);
     let preview = a.areas().preview;
     a.update(Msg::Mouse(Mouse::Click, preview.x + 12, preview.y));
     let top = frame(&a).lines().nth(1).unwrap().to_owned();
@@ -387,7 +389,7 @@ fn every_level_shows_the_same_words() {
 fn the_main_frame() {
     let shown = frame(&sized(&[("glyphs", "ascii")], (80, 12), Depth::True));
     let want = [
-        "+Objects 4-----------------------------++Preview - Raw - Info------------------+",
+        "+Objects 4-----------------------------++Contents------------------------------+",
         "|> / dir/                    2026-01-01||loading                               |",
         "|  - a.md               30B  2026-01-01||                                      |",
         "|  - b.txt              10B  2026-01-01||                                      |",
@@ -396,6 +398,19 @@ fn the_main_frame() {
     let got: Vec<_> = shown.lines().skip(1).take(want.len()).collect();
     assert_eq!(got, want);
     assert!(shown.lines().last().unwrap().contains("? commands"));
+}
+
+#[test]
+fn a_folder_shows_its_contents_without_tabs() {
+    let mut a = app();
+    assert!(a.preview.is_none());
+    keys(&mut a, "]");
+    assert!(a.tab == preview::Tab::Preview);
+    assert!(!a.bar().iter().any(|(_, _, act)| *act == Action::NextTab));
+    keys(&mut a, "j");
+    assert!(frame(&a).contains("Preview - Raw - Info"));
+    keys(&mut a, "]");
+    assert!(a.tab == preview::Tab::Raw);
 }
 
 #[test]
