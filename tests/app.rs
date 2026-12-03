@@ -346,6 +346,16 @@ fn the_palette_finds_actions_in_the_users_words() {
 }
 
 #[test]
+fn a_disabled_command_keeps_its_help_and_does_nothing() {
+    let mut a = app();
+    assert!(a.unavailable(Action::Next).is_some());
+    keys(&mut a, "?/next match");
+    assert!(frame(&a).contains("next match") && !frame(&a).contains("unavailable"), "{}", frame(&a));
+    keys(&mut a, "\n");
+    assert!(matches!(a.overlay, Some(Overlay::Palette(_))));
+}
+
+#[test]
 fn the_theme_picker_previews_restores_and_saves() {
     let mut a = app();
     a.act(Action::Themes);

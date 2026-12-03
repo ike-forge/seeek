@@ -1254,6 +1254,9 @@ impl App {
                 let rows = self.palette_rows(&picker.search.text);
                 match picker.key(key, rows.len()) {
                     Picked::Close => return,
+                    // A disabled command keeps the palette open and does nothing.
+                    Picked::Accept
+                        if rows.get(picker.cursor).is_some_and(|s| self.unavailable(s.action).is_some()) => {}
                     Picked::Accept => {
                         let Some(spec) = rows.get(picker.cursor) else { return };
                         self.recent.retain(|a| *a != spec.action);

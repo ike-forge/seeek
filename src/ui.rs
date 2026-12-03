@@ -577,14 +577,14 @@ impl Ui<'_, '_> {
                     .palette_rows(&picker.search.text)
                     .into_iter()
                     .map(|s| {
-                        let off = app.unavailable(s.action);
-                        let name = if off.is_some() { Role::text_faint } else { Role::text };
-                        let note = off.map_or_else(|| s.help.to_owned(), |why| format!("unavailable: {why}"));
+                        // A disabled command is greyed out whole, its help unchanged.
+                        let off = app.unavailable(s.action).is_some();
+                        let role = |on| if off { Role::border } else { on };
                         Line::from(vec![
-                            self.span(Role::shortcut, format!("{:<9}", app.keymap.label(s.action))),
-                            self.span(Role::text_faint, format!("{:<8} ", s.group)),
-                            self.span(name, format!("{:<21}", s.name)),
-                            self.span(Role::text_dim, note),
+                            self.span(role(Role::shortcut), format!("{:<9}", app.keymap.label(s.action))),
+                            self.span(role(Role::text_faint), format!("{:<8} ", s.group)),
+                            self.span(role(Role::text), format!("{:<21}", s.name)),
+                            self.span(role(Role::text_dim), s.help),
                         ])
                     })
                     .collect();
