@@ -503,10 +503,16 @@ impl Ui<'_, '_> {
 
     fn bar(&mut self, area: Rect) {
         let mut spans = vec![];
-        for (key, name, _) in self.app.bar_shown() {
+        // Each entry but the last takes " key name |", the width `bar_at` counts.
+        let shown = self.app.bar_shown();
+        let last = shown.len().saturating_sub(1);
+        for (i, (key, name, _)) in shown.into_iter().enumerate() {
             spans.push(Span::raw(" "));
             spans.push(self.span(Role::shortcut, key));
-            spans.push(self.span(Role::text_dim, format!(" {name}  ")));
+            spans.push(self.span(Role::text_dim, format!(" {name} ")));
+            if i < last {
+                spans.push(self.span(Role::border, "|"));
+            }
         }
         self.line(area, 0, Line::from(spans), None);
     }
