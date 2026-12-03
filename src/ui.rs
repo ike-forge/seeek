@@ -503,10 +503,16 @@ impl Ui<'_, '_> {
 
     fn bar(&mut self, area: Rect) {
         let mut spans = vec![];
-        for (key, name, _) in self.app.bar_shown() {
+        // Each entry but the last takes " key name |", the width `bar_at` counts.
+        let shown = self.app.bar_shown();
+        let last = shown.len().saturating_sub(1);
+        for (i, (key, name, _)) in shown.into_iter().enumerate() {
             spans.push(Span::raw(" "));
             spans.push(self.span(Role::shortcut, key));
-            spans.push(self.span(Role::text_dim, format!(" {name}  ")));
+            spans.push(self.span(Role::text_dim, format!(" {name} ")));
+            if i < last {
+                spans.push(self.span(Role::border, "|"));
+            }
         }
         self.line(area, 0, Line::from(spans), None);
     }
@@ -571,14 +577,14 @@ impl Ui<'_, '_> {
                     .palette_rows(&picker.search.text)
                     .into_iter()
                     .map(|s| {
-                        let off = app.unavailable(s.action);
-                        let name = if off.is_some() { Role::text_faint } else { Role::text };
-                        let note = off.map_or_else(|| s.help.to_owned(), |why| format!("unavailable: {why}"));
+                        // A disabled command is greyed out whole, its help unchanged.
+                        let off = app.unavailable(s.action).is_some();
+                        let role = |on| if off { Role::border } else { on };
                         Line::from(vec![
-                            self.span(Role::shortcut, format!("{:<9}", app.keymap.label(s.action))),
-                            self.span(Role::text_faint, format!("{:<8} ", s.group)),
-                            self.span(name, format!("{:<21}", s.name)),
-                            self.span(Role::text_dim, note),
+                            self.span(role(Role::shortcut), format!("{:<9}", app.keymap.label(s.action))),
+                            self.span(role(Role::text_faint), format!("{:<8} ", s.group)),
+                            self.span(role(Role::text), format!("{:<21}", s.name)),
+                            self.span(role(Role::text_dim), s.help),
                         ])
                     })
                     .collect();
