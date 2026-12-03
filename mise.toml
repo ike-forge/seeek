@@ -13,8 +13,8 @@ description = "Run s3ek against the fixture (requires `mise run s3:up`)"
 run = "cargo run -- --config fixture/config.toml"
 
 [tasks.install]
-description = "Build the release binary and link it into ~/.local/bin as `local-s3ek`, alongside an installed `s3ek`"
-run = "cargo build --release --locked && mkdir -p ~/.local/bin && ln -sf $PWD/target/release/s3ek ~/.local/bin/local-s3ek"
+description = "Build the release binary and link it into ~/.local/bin as `s3ek-local`, alongside an installed `s3ek`"
+run = "cargo build --release --locked && mkdir -p ~/.local/bin && ln -sf $PWD/target/release/s3ek ~/.local/bin/s3ek-local"
 
 [tasks.fmt]
 run = "cargo fmt"
