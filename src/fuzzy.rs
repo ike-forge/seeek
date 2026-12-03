@@ -1,4 +1,4 @@
-//! Fuzzy matching for palette, pickers and filter, after fzf's v1: every term must
+//! Fuzzy matching for palette, pickers and the list filter, after fzf's v1: every term must
 //! appear in order, not necessarily together, and tighter hits rank higher.
 //! Linear in the haystack, since it runs over every entry on every keystroke.
 

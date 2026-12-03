@@ -567,9 +567,9 @@ impl App {
     /// Indices of `listing` that pass `filter`, in the current order.
     fn shown(&self, listing: &Listing, filter: &str) -> Vec<usize> {
         let (sort, reverse) = (self.sort, self.reverse);
-        let query = filter.to_lowercase();
+        let fuzzy = Fuzzy::new(filter);
         let mut visible: Vec<usize> = (0..listing.entries.len())
-            .filter(|i| query.is_empty() || listing.entries[*i].name.to_lowercase().contains(&query))
+            .filter(|i| fuzzy.as_ref().is_none_or(|f| f.find(&listing.entries[*i].name).is_some()))
             .collect();
         visible.sort_by(|a, b| {
             let (a, b) = (&listing.entries[*a], &listing.entries[*b]);

@@ -10,7 +10,7 @@ twice.
 | `w`, `ctrl-e` | download | vim's write; `ctrl-e` is LazyDB's export |
 | `Space`, `v` | mark, visual range | yazi, vim |
 | `y` | copy the `s3://` URI; in the log, the line | vim |
-| `/` | filter the list, search the preview and the pickers | vim |
+| `/` | filter the list (fuzzy: `scor nvi` keeps `scoring-nvidia-…`), search the preview and the pickers | vim |
 | `n` `N` | next / previous match | vim |
 | `s` `S` | sort by name, size, modified / reverse | LazyDB; shifted is the stronger variant |
 | `r` | refresh | LazyGit |

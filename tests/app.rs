@@ -154,6 +154,17 @@ fn the_filter_is_live_and_letters_are_text_in_it() {
 }
 
 #[test]
+fn the_filter_is_fuzzy() {
+    let mut a = app();
+    keys(&mut a, "/btx\n");
+    assert_eq!(names(&a), ["b.txt"]);
+    keys(&mut a, "\u{1b}/txt c\n");
+    assert_eq!(names(&a), ["c.txt"]);
+    keys(&mut a, "\u{1b}/txb\n");
+    assert!(names(&a).is_empty(), "letters must come in order");
+}
+
+#[test]
 fn chords_work_over_text_input_and_ctrl_c_everywhere() {
     let mut a = app();
     keys(&mut a, "/");
