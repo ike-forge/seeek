@@ -128,7 +128,7 @@ pub fn draw(app: &App, frame: &mut Frame<'_>) {
         return;
     }
     let mut ui = Ui { app, theme, level: Level::of(app), frame };
-    let areas = app.areas();
+    let areas = app.drawn();
     ui.header(areas.header);
     ui.parent(areas.parent);
     ui.objects(areas.objects);

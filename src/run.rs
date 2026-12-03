@@ -20,7 +20,7 @@ use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
 
-use crate::app::{App, Boot, Effect, Mouse, Msg, Tone, start};
+use crate::app::{App, Boot, Effect, FRAME_MS, Mouse, Msg, Tone, start};
 use crate::clipboard;
 use crate::config::save_theme;
 use crate::keys::Key;
@@ -358,19 +358,26 @@ async fn drive(
 ) -> Result<()> {
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut frames = tokio::time::interval(Duration::from_millis(FRAME_MS));
+    frames.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     while !app.quit {
         terminal.draw(|frame| crate::ui::draw(&app, frame))?;
         let first = tokio::select! {
             msg = rx.recv() => msg,
             _ = ticker.tick(), if app.busy() => Some(Msg::Tick),
+            _ = frames.tick(), if app.sliding() => Some(Msg::Frame),
         };
         let Some(first) = first else { break };
+        let sliding = app.sliding();
         let mut next = Some(first);
         while let Some(msg) = next {
             for effect in app.update(msg) {
                 runtime.run(effect);
             }
             next = if app.quit { None } else { rx.try_recv().ok() };
+        }
+        if app.sliding() && !sliding {
+            frames.reset();
         }
     }
     Ok(())

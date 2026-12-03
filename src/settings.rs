@@ -133,6 +133,7 @@ pub const SETTINGS: &[Setting] = &[
     set("sort", Choice(&["name", "size", "modified"]), "name", App, "name, size or modified"),
     set("reverse", Bool, "false", App, "reverse the sort"),
     set("wrap", Bool, "true", App, "wrap long preview lines"),
+    set("transition", int(0, 1000), "200", App, "milliseconds the columns slide on h and l; 0: instant"),
     set("theme", Text, "seek-dark", App, "a built-in or [themes.*] name; ctrl-t lists them"),
     set("background", Text, "theme", App, "theme, terminal or #rrggbb"),
     set(

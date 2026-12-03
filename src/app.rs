@@ -19,6 +19,18 @@ use crate::theme::{Depth, Ground, Theme, hex};
 const TOAST_TICKS: u8 = 20;
 const PREVIEWS: usize = 24;
 const LOG_LINES: usize = 500;
+/// The runtime sends a [`Msg::Frame`] this often while a slide runs.
+pub const FRAME_MS: u64 = 16;
+
+/// Columns moving from where they stood before a step left or right.
+#[derive(Debug, Clone, Copy)]
+pub struct Slide {
+    parent: Rect,
+    objects: Rect,
+    preview: Rect,
+    frame: u64,
+    frames: u64,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Listing {
@@ -200,6 +212,7 @@ pub enum Msg {
     Mouse(Mouse, u16, u16),
     Resize(u16, u16),
     Tick,
+    Frame,
     HoverDue(u64),
     Listed { epoch: u64, at: Location, request: u64, result: Result<Page, Failure> },
     Previewed { epoch: u64, request: u64, result: Result<(Arc<Head>, Doc), Failure> },
@@ -314,6 +327,7 @@ pub struct App {
     recent: Vec<Action>,
     hover: u64,
     pub ticks: u64,
+    slide: Option<Slide>,
     pub quit: bool,
     home: Option<String>,
     cwd: String,
@@ -387,6 +401,7 @@ pub fn start(boot: Boot) -> (App, Vec<Effect>) {
         recent: vec![],
         hover: 0,
         ticks: 0,
+        slide: None,
         quit: false,
         home,
         cwd,
@@ -414,6 +429,46 @@ impl App {
 
     pub fn areas(&self) -> layout::Areas {
         layout::compute(self.size.0, self.size.1, self.zoom)
+    }
+
+    /// The areas as drawn: [`Self::areas`] part way through a slide.
+    pub fn drawn(&self) -> layout::Areas {
+        let mut areas = self.areas();
+        if let Some(s) = &self.slide {
+            let t = ease(s.frame, s.frames);
+            areas.parent = between(s.parent, areas.parent, t);
+            areas.objects = between(s.objects, areas.objects, t);
+            areas.preview = between(s.preview, areas.preview, t);
+        }
+        areas
+    }
+
+    /// Frames are due.
+    pub fn sliding(&self) -> bool {
+        self.slide.is_some()
+    }
+
+    /// Starts the columns where the step left them: right, each moves one
+    /// column left; left, each moves one column right.
+    fn slide(&mut self, right: bool) {
+        let frames = self.config.int("transition").div_ceil(FRAME_MS);
+        let areas = self.areas();
+        if frames == 0 || self.zoom {
+            self.slide = None;
+            return;
+        }
+        let edge = |x| Rect::new(x, areas.objects.y, 0, areas.objects.height);
+        self.slide = Some(if right {
+            Slide {
+                parent: areas.objects,
+                objects: areas.preview,
+                preview: edge(self.size.0),
+                frame: 0,
+                frames,
+            }
+        } else {
+            Slide { parent: edge(0), objects: areas.parent, preview: areas.objects, frame: 0, frames }
+        });
     }
 
     pub fn listing(&self) -> Option<&Listing> {
@@ -867,7 +922,10 @@ impl App {
             Action::Open => {
                 if let Some(entry) = self.entry().cloned() {
                     match Self::child(&self.at, &entry) {
-                        Some(child) => self.go(child, fx),
+                        Some(child) => {
+                            self.go(child, fx);
+                            self.slide(true);
+                        }
                         None => self.focus_preview(fx),
                     }
                 }
@@ -877,6 +935,7 @@ impl App {
                     let key = self.at.key_in_parent().to_owned();
                     self.views.entry(up.clone()).or_default().cursor = key;
                     self.go(up, fx);
+                    self.slide(false);
                 }
             }
             Action::Back => {
@@ -975,6 +1034,7 @@ impl App {
                     self.focus_preview(fx);
                     self.zoom = self.focus == Focus::Preview;
                 }
+                self.slide = None;
                 self.relayout(fx);
                 self.follow();
             }
@@ -1696,6 +1756,7 @@ impl App {
             Msg::Mouse(kind, x, y) => self.mouse(&kind, x, y, &mut fx),
             Msg::Resize(w, h) => {
                 self.size = (w, h);
+                self.slide = None;
                 self.follow();
                 self.relayout(&mut fx);
                 self.clamp_overlay();
@@ -1706,6 +1767,14 @@ impl App {
                     toast.ticks = toast.ticks.saturating_sub(1);
                     if toast.ticks == 0 {
                         self.toast = None;
+                    }
+                }
+            }
+            Msg::Frame => {
+                if let Some(s) = &mut self.slide {
+                    s.frame += 1;
+                    if s.frame >= s.frames {
+                        self.slide = None;
                     }
                 }
             }
@@ -1874,4 +1943,22 @@ fn pick(cursor: &mut usize, row: Option<usize>, rows: usize, len: usize) -> bool
         *cursor = hit;
     }
     hit.is_some()
+}
+
+/// Ease-out cubic progress of `frame` in `frames`, in thousandths.
+fn ease(frame: u64, frames: u64) -> u64 {
+    let left = 1000 - (frame * 1000 / frames.max(1)).min(1000);
+    1000 - left * left * left / 1_000_000
+}
+
+/// Edges, not widths, are moved, so the rectangle stays within both ends.
+fn between(from: Rect, to: Rect, t: u64) -> Rect {
+    let at = |a: u16, b: u16| {
+        let t = i64::try_from(t).unwrap_or(1000);
+        let x = i64::from(a) + (i64::from(b) - i64::from(a)) * t / 1000;
+        u16::try_from(x).unwrap_or(b)
+    };
+    let left = at(from.x, to.x);
+    let right = at(from.right(), to.right()).max(left);
+    Rect::new(left, to.y, right - left, to.height)
 }
