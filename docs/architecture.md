@@ -19,6 +19,8 @@ every result comes back as a `Msg`. `ui.rs` draws and decides nothing;
 - **Read-only.** No code path writes to S3.
 - **Stale results are dropped by number.** Connections carry an epoch,
   listings and previews a request id.
+- **Slides count frames, not time**: the runtime sends `Msg::Frame` every
+  16 ms while one runs, so `app.rs` stays clock-free; `transition` 0 skips it.
 - **Previews are bounded and debounced**: `preview_bytes` from the start of the
   object, 120 ms after the cursor rests.
 - **Object content and keys are hostile.** Text passes `text::clean` before it

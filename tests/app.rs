@@ -639,3 +639,35 @@ fn clicking_a_choice_answers_the_row_under_the_pointer() {
     let fx = a.update(Msg::Mouse(Mouse::Click, area.x + 3, y));
     assert!(matches!(fx[..], [Effect::Download { overwrite: true, .. }]));
 }
+
+#[test]
+fn stepping_right_slides_the_columns_into_place() {
+    let mut a = app();
+    let end = a.areas();
+    keys(&mut a, "l");
+    assert_eq!(a.at.uri(), "s3://b/dir/");
+    assert!(a.sliding());
+    assert_eq!(a.drawn().parent.x, end.objects.x);
+    assert_eq!(a.drawn().objects.x, end.preview.x);
+    frame(&a);
+    let mut frames = 0;
+    while a.sliding() {
+        a.update(Msg::Frame);
+        assert!(a.drawn().objects.right() <= a.size.0);
+        frames += 1;
+    }
+    assert_eq!(frames, 13);
+    assert_eq!(a.drawn().objects, end.objects);
+}
+
+#[test]
+fn stepping_left_slides_back_and_zero_is_instant() {
+    let mut a = app();
+    let end = a.areas();
+    keys(&mut a, "h");
+    assert_eq!(a.drawn().objects.x, end.parent.x);
+    assert_eq!(a.drawn().preview.x, end.objects.x);
+    let mut a = sized(&[("transition", "0")], (120, 30), Depth::True);
+    keys(&mut a, "lh");
+    assert!(!a.sliding());
+}
