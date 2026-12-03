@@ -34,7 +34,6 @@ enum Glyph {
     Image,
     Archive,
     Cursor,
-    Marked,
     Ellipsis,
     Down,
     Dot,
@@ -59,7 +58,6 @@ impl Level {
             Glyph::Image => ("\u{f1c5}", "▣", "-"),
             Glyph::Archive => ("\u{f1c6}", "▤", "-"),
             Glyph::Cursor => ("▌", "▌", ">"),
-            Glyph::Marked => ("●", "●", "*"),
             Glyph::Ellipsis => ("…", "…", "~"),
             Glyph::Down => ("\u{f019}", "↓", "v"),
             Glyph::Dot => ("·", "·", "-"),
@@ -310,7 +308,7 @@ impl Ui<'_, '_> {
             self.vacant(inner, listing, &app.at);
             return;
         }
-        let cells = usize::from(inner.width).saturating_sub(2);
+        let cells = usize::from(inner.width).saturating_sub(1);
         for (y, row) in (app.offset..app.visible.len()).take(usize::from(inner.height)).enumerate() {
             let Some(entry) = listing.entries.get(app.visible[row]) else {
                 continue;
@@ -319,8 +317,6 @@ impl Ui<'_, '_> {
             let marked = app.marks.contains(&entry.key) || app.ranged(row);
             let mut line = self.row(entry, cells, true);
             let bar = if cursor { self.level.glyph(Glyph::Cursor) } else { " " };
-            let dot = if marked { self.level.glyph(Glyph::Marked) } else { " " };
-            line.spans.insert(0, self.span(Role::marked, dot));
             line.spans.insert(0, self.span(Role::border_focused, if focused { bar } else { " " }));
             let wash = if cursor && focused {
                 Some(self.theme.wash(Role::selection))

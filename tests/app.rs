@@ -405,10 +405,10 @@ fn the_main_frame() {
     let shown = frame(&sized(&[("glyphs", "ascii")], (80, 12), Depth::True));
     let want = [
         "+Objects 4-----------------------------++Contents------------------------------+",
-        "|> / dir/                    2026-01-01||loading                               |",
-        "|  - a.md               30B  2026-01-01||                                      |",
-        "|  - b.txt              10B  2026-01-01||                                      |",
-        "|  - c.txt              20B  2026-01-01||                                      |",
+        "|>/ dir/                     2026-01-01||loading                               |",
+        "| - a.md                30B  2026-01-01||                                      |",
+        "| - b.txt               10B  2026-01-01||                                      |",
+        "| - c.txt               20B  2026-01-01||                                      |",
     ];
     let got: Vec<_> = shown.lines().skip(1).take(want.len()).collect();
     assert_eq!(got, want);

@@ -44,7 +44,7 @@ macro_rules! roles {
 roles! {
     background, selection, marked_bg, match_bg, border, border_focused,
     text, text_dim, text_faint, accent, shortcut, success, warning, error, info,
-    bucket, prefix, object, marked,
+    bucket, prefix, object,
     keyword, string, number, comment, function, heading, link,
 }
 
@@ -67,7 +67,6 @@ const SEEK_DARK: Palette = Palette {
     bucket: 0xf5b971,
     prefix: 0x84c9f5,
     object: 0xe6edf3,
-    marked: 0xe8c860,
     keyword: 0xd4b0f7,
     string: 0x9edc9a,
     number: 0xf5b971,
@@ -96,7 +95,6 @@ const SEEK_LIGHT: Palette = Palette {
     bucket: 0x7d4600,
     prefix: 0x085d8c,
     object: 0x1d262e,
-    marked: 0x6b5000,
     keyword: 0x69379b,
     string: 0x1c6127,
     number: 0x7d4600,
@@ -145,7 +143,6 @@ const fn catppuccin(c: [u32; 16]) -> Palette {
         bucket: peach,
         prefix: blue,
         object: text,
-        marked: yellow,
         keyword: mauve,
         string: green,
         number: peach,
@@ -193,7 +190,6 @@ const fn solarized(base: u32, highlight: u32, text: u32, dim: u32, faint: u32) -
         bucket: 0xcb4b16,
         prefix: 0x268bd2,
         object: text,
-        marked: 0xb58900,
         keyword: 0x859900,
         string: 0x2aa198,
         number: 0xd33682,
@@ -223,7 +219,6 @@ const DRACULA: Palette = Palette {
     bucket: 0xffb86c,
     prefix: 0x8be9fd,
     object: 0xf8f8f2,
-    marked: 0xf1fa8c,
     keyword: 0xff79c6,
     string: 0xf1fa8c,
     number: 0xbd93f9,
