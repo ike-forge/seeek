@@ -6,6 +6,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::app::{
     App, CONFLICT, Flash, Focus, Listing, Lit, Overlay, Phase, Picker, Shown, Tone, overlay_offset,
@@ -14,6 +15,7 @@ use crate::config::Choice;
 use crate::keys::Action;
 use crate::layout::{FOOTER, MIN_HEIGHT, MIN_WIDTH};
 use crate::location::Location;
+use crate::pager::{Pos, Row};
 use crate::preview::Tab;
 use crate::s3::{Entry, Kind, Target};
 use crate::text::{Input, clean, date, size, truncate, width};
@@ -418,16 +420,80 @@ impl Ui<'_, '_> {
             }
             Some(Shown::Ready { .. }) => {
                 let rows = usize::from(inner.height);
-                for (y, n) in (app.scroll..app.lines.len()).take(rows).enumerate() {
-                    let spans: Vec<_> =
-                        app.lines[n].iter().map(|s| self.span(s.role, s.text.as_str())).collect();
-                    let hit = app.matches.binary_search(&n).is_ok();
-                    let wash = hit.then(|| self.theme.wash(Role::match_bg));
-                    self.line(inner, y as u16, Line::from(spans), wash);
+                for (y, row) in app.pager.rows.iter().skip(app.pager.scroll).take(rows).enumerate() {
+                    let here = focused && row.line == app.pager.cursor.line;
+                    let wash =
+                        (here && app.pager.selection().is_none()).then(|| self.theme.wash(Role::marked_bg));
+                    let line = self.text_row(row, usize::from(inner.width), focused);
+                    self.line(inner, y as u16, line, wash);
                 }
             }
             None => {}
         }
+    }
+
+    /// A row of the preview from the cell the pager scrolled to, with matches,
+    /// selection, flash and cursor laid over its colours.
+    fn text_row(&self, row: &Row, cells: usize, focused: bool) -> Line<'static> {
+        let app = self.app;
+        let pager = &app.pager;
+        let selected = pager.selection().filter(|_| focused);
+        let lit = match &app.flash {
+            Some(Flash { lit: Lit::Text(range), .. }) => Some(*range),
+            _ => None,
+        };
+        let cursor = (focused && pager.cursor.line == row.line).then_some(pager.cursor.col);
+        let style = |col: usize, role: Role| {
+            let at = Pos { line: row.line, col };
+            if lit.is_some_and(|r| r.covers(at)) {
+                return Style::default().add_modifier(Modifier::REVERSED);
+            }
+            let mut style = self.fg(role);
+            if selected.is_some_and(|r| r.covers(at)) {
+                style = style.patch(self.theme.wash(Role::selection));
+            } else if pager.matched(at) {
+                style = style.patch(self.theme.wash(Role::match_bg));
+            }
+            if cursor == Some(col) {
+                // Without colour the selection is reversed already.
+                style = if style.add_modifier.contains(Modifier::REVERSED) {
+                    style.remove_modifier(Modifier::REVERSED)
+                } else {
+                    style.add_modifier(Modifier::REVERSED)
+                };
+            }
+            style
+        };
+        let mut spans: Vec<Span<'static>> = vec![];
+        let mut push = |text: &str, style: Style| match spans.last_mut() {
+            Some(last) if last.style == style => last.content.to_mut().push_str(text),
+            _ => spans.push(Span::styled(text.to_owned(), style)),
+        };
+        let (mut col, mut x) = (row.start, 0);
+        let mut roles = row.spans.iter().map(|s| (s.text.len(), s.role));
+        let (mut end, mut role) = (0, Role::text);
+        for (byte, g) in row.text.grapheme_indices(true) {
+            while byte >= end {
+                let Some(next) = roles.next() else { break };
+                (end, role) = (end + next.0, next.1);
+            }
+            let w = width(g);
+            if x >= pager.left + cells {
+                break;
+            }
+            if x >= pager.left {
+                push(g, style(col, role));
+            } else if x + w > pager.left {
+                push(&" ".repeat(x + w - pager.left), style(col, role));
+            }
+            x += w;
+            col += 1;
+        }
+        // An empty line still shows the cursor and the selection.
+        if row.text.is_empty() {
+            push(" ", style(0, Role::text));
+        }
+        Line::from(spans)
     }
 
     fn child(&mut self, area: Rect) {
@@ -504,11 +570,13 @@ impl Ui<'_, '_> {
             if app.listing().is_some_and(|l| l.error.is_some() && !l.entries.is_empty()) {
                 facts.push("listing incomplete, r retries".into());
             }
+            let pager = &app.pager;
             if !app.search.text.is_empty() {
-                facts.push(format!("{} matching lines", app.matches.len()));
+                facts.push(format!("match {} of {}", pager.match_number(), pager.matches.len()));
             }
-            if app.focus == Focus::Preview && !app.lines.is_empty() {
-                facts.push(format!("line {} of {}", app.scroll + 1, app.lines.len()));
+            if app.focus == Focus::Preview && !pager.rows.is_empty() {
+                let at = pager.cursor;
+                facts.push(format!("line {} of {} col {}", at.line + 1, pager.lines(), at.col + 1));
             }
             spans.push(self.span(Role::text_dim, facts.join(&format!(" {dot} "))));
         }
@@ -607,7 +675,10 @@ impl Ui<'_, '_> {
                         let off = app.unavailable(s.action).is_some();
                         let role = |on| if off { Role::border } else { on };
                         Line::from(vec![
-                            self.span(role(Role::shortcut), format!("{:<9}", app.keymap.label(s.action))),
+                            self.span(
+                                role(Role::shortcut),
+                                format!("{:<9}", app.keymap.label_in(s.action, app.focus == Focus::Preview)),
+                            ),
                             self.span(role(Role::text_faint), format!("{:<8} ", s.group)),
                             self.span(role(Role::text), format!("{:<21}", s.name)),
                             self.span(role(Role::text_dim), s.help),

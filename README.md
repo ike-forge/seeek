@@ -32,6 +32,9 @@ s3ek --config=./minio.toml
 - **Preview**: Markdown, HTML, JSON, CSV and TSV rendered, source code
   highlighted, gzip looked into, a hex dump for the rest. `[` and `]` switch
   between Preview, Raw and Info. A prefix shows its contents instead.
+  `l` focuses it: a vim-like cursor (`h j k l w b e 0 $ g G`), `v` and `V` to
+  select, `y` to copy, `/` to search as you type. It copies the text as shown:
+  tabs are four spaces.
 - **Connections** (`c`): switch between AWS profiles and configured connections.
   Asked at startup when `[connections.*]` exist and neither `connection` nor any
   connection setting is given; nothing is contacted before the answer.

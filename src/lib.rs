@@ -5,6 +5,7 @@ pub mod fuzzy;
 pub mod keys;
 pub mod layout;
 pub mod location;
+pub mod pager;
 pub mod preview;
 pub mod run;
 pub mod s3;

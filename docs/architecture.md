@@ -12,6 +12,7 @@ every result comes back as a `Msg`. `ui.rs` draws and decides nothing;
 | `s3.rs` | AWS SDK: listing, ranged reads, download plans, downloads |
 | `location.rs` | URIs, and the mapping of keys to local paths |
 | `preview.rs` | bytes to styled lines |
+| `pager.rs` | the preview's cursor, selection, search and scroll |
 | `theme.rs` | roles and palettes |
 
 ## Decisions
