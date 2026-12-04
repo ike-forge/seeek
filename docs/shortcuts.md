@@ -9,7 +9,7 @@ twice.
 | `h` `Backspace` / `l` `Enter` | parent / open | yazi; only a text object is entered |
 | `w`, `ctrl-e` | download | vim's write; `ctrl-e` is LazyDB's export |
 | `Space`, `v` | mark, visual range | yazi, vim |
-| `y` | copy the `s3://` URI; in the log, the line | vim |
+| `y` | yank the `s3://` URI; in the log, the line. Spends marks and range, flashes the rows; a zoomed preview hides them, so it toasts | vim |
 | `/` | filter the list (fuzzy: `scor nvi` keeps `scoring-nvidia-…`), search the preview and the pickers | vim |
 | `n` `N` | next / previous match | vim |
 | `s` `S` | sort by name, size, modified / reverse | LazyDB; shifted is the stronger variant |

@@ -7,7 +7,9 @@ use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
-use crate::app::{App, CONFLICT, Focus, Listing, Overlay, Phase, Picker, Shown, Tone, overlay_offset};
+use crate::app::{
+    App, CONFLICT, Flash, Focus, Listing, Lit, Overlay, Phase, Picker, Shown, Tone, overlay_offset,
+};
 use crate::config::Choice;
 use crate::keys::Action;
 use crate::layout::{FOOTER, MIN_HEIGHT, MIN_WIDTH};
@@ -88,6 +90,14 @@ impl Level {
             Self::Nerd | Self::Unicode => border::ROUNDED,
         }
     }
+}
+
+/// Span colours are dropped: inverted, each would become its own background.
+fn flash(line: &mut Line<'_>) -> Style {
+    for span in &mut line.spans {
+        span.style = Style::default();
+    }
+    Style::default().add_modifier(Modifier::REVERSED)
 }
 
 fn icon(entry: &Entry) -> (Glyph, Role) {
@@ -318,7 +328,11 @@ impl Ui<'_, '_> {
             let mut line = self.row(entry, cells, true);
             let bar = if cursor { self.level.glyph(Glyph::Cursor) } else { " " };
             line.spans.insert(0, self.span(Role::border_focused, if focused { bar } else { " " }));
-            let wash = if cursor && focused {
+            let lit =
+                matches!(&app.flash, Some(Flash { lit: Lit::Rows(keys), .. }) if keys.contains(&entry.key));
+            let wash = if lit {
+                Some(flash(&mut line))
+            } else if cursor && focused {
                 Some(self.theme.wash(Role::selection))
             } else if marked || cursor {
                 Some(self.theme.wash(Role::marked_bg))
@@ -559,11 +573,23 @@ impl Ui<'_, '_> {
     fn choices(&mut self, area: Rect, cursor: usize, rows: Vec<Line<'_>>) {
         let shown = usize::from(area.height);
         let offset = overlay_offset(cursor, shown);
+        let flashed = match &self.app.flash {
+            Some(Flash { lit: Lit::Log(row), .. })
+                if matches!(self.app.overlay, Some(Overlay::Log { .. })) =>
+            {
+                Some(*row)
+            }
+            _ => None,
+        };
         for (y, mut line) in rows.into_iter().enumerate().skip(offset).take(shown) {
             let here = y == cursor;
             let mark = if here { self.level.glyph(Glyph::Cursor) } else { " " };
             line.spans.insert(0, self.span(Role::border_focused, mark));
-            let wash = here.then(|| self.theme.wash(Role::selection));
+            let wash = if flashed == Some(y) {
+                Some(flash(&mut line))
+            } else {
+                here.then(|| self.theme.wash(Role::selection))
+            };
             self.line(area, (y - offset) as u16, line, wash);
         }
     }

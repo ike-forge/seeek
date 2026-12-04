@@ -214,6 +214,7 @@ pub enum Msg {
     Tick,
     Frame,
     HoverDue(u64),
+    FlashDone(u64),
     Listed { epoch: u64, at: Location, request: u64, result: Result<Page, Failure> },
     Previewed { epoch: u64, request: u64, result: Result<(Arc<Head>, Doc), Failure> },
     Rendered { epoch: u64, request: u64, doc: Doc },
@@ -278,7 +279,21 @@ pub enum Effect {
     },
     Complete(String),
     Yank(String),
+    /// Ends the flash of this id. A timer: the shared tick is too coarse.
+    Flash(u64),
     SaveTheme(PathBuf, String),
+}
+
+/// What the last yank took: the selection is spent, so this remembers it.
+pub enum Lit {
+    /// Entry keys of the current listing.
+    Rows(BTreeSet<String>),
+    Log(usize),
+}
+
+pub struct Flash {
+    pub lit: Lit,
+    id: u64,
 }
 
 pub struct App {
@@ -322,6 +337,7 @@ pub struct App {
     pub jobs: Vec<Job>,
     pub profiles: Vec<String>,
     pub toast: Option<Toast>,
+    pub flash: Option<Flash>,
     pub log: Vec<(Tone, String)>,
     pub diagnostics: Vec<String>,
     recent: Vec<Action>,
@@ -396,6 +412,7 @@ pub fn start(boot: Boot) -> (App, Vec<Effect>) {
         jobs: vec![],
         profiles: vec![],
         toast: None,
+        flash: None,
         log: vec![],
         diagnostics: notes,
         recent: vec![],
@@ -477,6 +494,40 @@ impl App {
 
     pub fn entry(&self) -> Option<&Entry> {
         self.listing()?.entries.get(*self.visible.get(self.cursor)?)
+    }
+
+    /// As nvim's `y`: takes the selection in drawn order, spends it, returns
+    /// to the anchor and flashes what it took.
+    fn yank(&mut self, fx: &mut Vec<Effect>) {
+        let Some(listing) = self.listing() else {
+            return;
+        };
+        let rows: BTreeMap<&str, usize> =
+            self.visible.iter().enumerate().map(|(row, i)| (listing.entries[*i].key.as_str(), row)).collect();
+        let key = |t: &Target| if t.kind == Kind::Bucket { t.bucket.clone() } else { t.key.clone() };
+        let mut targets = self.selection();
+        if targets.is_empty() {
+            return;
+        }
+        targets.sort_by_key(|t| rows.get(key(t).as_str()).copied().unwrap_or(usize::MAX));
+        let keys = targets.iter().map(key).collect();
+        let uris: Vec<String> = targets.iter().map(Target::uri).collect();
+        fx.push(Effect::Yank(uris.join("\n")));
+        self.marks.clear();
+        if let Some(anchor) = self.anchor.take() {
+            self.step(anchor, fx);
+        }
+        // A zoomed preview hides the rows that would flash.
+        if self.areas().objects.width == 0 {
+            self.say(Tone::Success, format!("copied {}", uris.len()));
+        }
+        self.light(Lit::Rows(keys), fx);
+    }
+
+    fn light(&mut self, lit: Lit, fx: &mut Vec<Effect>) {
+        let id = self.id();
+        self.flash = Some(Flash { lit, id });
+        fx.push(Effect::Flash(id));
     }
 
     fn id(&mut self) -> u64 {
@@ -583,6 +634,7 @@ impl App {
     fn enter(&mut self, at: Location, fx: &mut Vec<Effect>) {
         let view = self.views.get(&at).cloned().unwrap_or_default();
         self.at = at.clone();
+        self.flash = None;
         self.filter = Input::new(&view.filter);
         self.filtering = false;
         self.marks.clear();
@@ -965,17 +1017,7 @@ impl App {
                     None => Some(self.cursor),
                 };
             }
-            Action::Yank => {
-                let uris: Vec<String> = self.selection().iter().map(Target::uri).collect();
-                self.say(
-                    Tone::Success,
-                    match uris.as_slice() {
-                        [one] => format!("copied {one}"),
-                        many => format!("copied {} URIs", many.len()),
-                    },
-                );
-                fx.push(Effect::Yank(uris.join("\n")));
-            }
+            Action::Yank => self.yank(fx),
             Action::Download => {
                 let targets = self.selection();
                 let input = Input::new(&self.default_path(&targets));
@@ -1386,7 +1428,7 @@ impl App {
             Overlay::Log { cursor } if key == Key::Char('y') => {
                 if let Some((_, text)) = self.log.get(*cursor) {
                     fx.push(Effect::Yank(text.clone()));
-                    self.say(Tone::Success, "copied the line");
+                    self.light(Lit::Log(*cursor), fx);
                 }
             }
             Overlay::Log { cursor: scroll } | Overlay::Diagnostics { scroll } => {
@@ -1782,6 +1824,11 @@ impl App {
                 }
             }
             Msg::HoverDue(n) if n == self.hover => self.hover_due(&mut fx),
+            Msg::FlashDone(n) => {
+                if self.flash.as_ref().is_some_and(|f| f.id == n) {
+                    self.flash = None;
+                }
+            }
             Msg::Listed { epoch, at, request, result } if epoch == self.epoch => {
                 self.listed(at, request, result, &mut fx);
             }

@@ -456,7 +456,33 @@ fn the_log_opens_on_its_last_command_and_copies_it() {
     assert!(frame(&a).contains("$ aws s3api list-objects-v2"));
     let Some(Overlay::Log { cursor }) = a.overlay else { panic!() };
     let line = a.log[cursor].1.clone();
-    assert!(matches!(&keys(&mut a, "y")[..], [Effect::Yank(text)] if *text == line));
+    assert!(matches!(&keys(&mut a, "y")[..], [Effect::Yank(text), Effect::Flash(_)] if *text == line));
+}
+
+fn yanked(fx: &[Effect]) -> (String, u64) {
+    let text = fx.iter().find_map(|e| match e {
+        Effect::Yank(text) => Some(text.clone()),
+        _ => None,
+    });
+    let id = fx.iter().find_map(|e| match e {
+        Effect::Flash(n) => Some(*n),
+        _ => None,
+    });
+    (text.unwrap(), id.unwrap())
+}
+
+#[test]
+fn a_yank_spends_the_range_returns_to_the_anchor_and_flashes() {
+    let mut a = app();
+    keys(&mut a, "jvj");
+    let (text, id) = yanked(&keys(&mut a, "y"));
+    assert_eq!(text.lines().count(), 2);
+    assert!(!text.ends_with('\n'));
+    assert_eq!((a.cursor, a.anchor, a.marks.len()), (1, None, 0));
+    assert!(a.toast.is_none());
+    assert!(a.flash.is_some());
+    a.update(Msg::FlashDone(id));
+    assert!(a.flash.is_none());
 }
 
 fn asked(top: &str, location: Option<&str>) -> (App, Vec<Effect>) {

@@ -29,6 +29,7 @@ use crate::preview;
 use crate::s3::{Plan, Store, profiles};
 
 const HOVER: Duration = Duration::from_millis(120);
+const FLASH: Duration = Duration::from_millis(480);
 const TICK: Duration = Duration::from_millis(250);
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// Progress is worth a frame this often, not once per chunk.
@@ -162,6 +163,12 @@ impl Runtime {
             Effect::Yank(text) => {
                 let _ = execute!(stdout(), CopyToClipboard::to_clipboard_from(&text));
                 clipboard::hand_off(&text);
+            }
+            Effect::Flash(n) => {
+                tokio::spawn(async move {
+                    tokio::time::sleep(FLASH).await;
+                    let _ = tx.send(Msg::FlashDone(n));
+                });
             }
             Effect::SaveTheme(path, name) => {
                 let note = match save_theme(&path, &name) {
