@@ -20,7 +20,7 @@ use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
 
-use crate::app::{App, Boot, Effect, FRAME_MS, Mouse, Msg, Tone, start};
+use crate::app::{App, Boot, Effect, FRAME_MS, Mouse, Msg, Scan, Tone, start};
 use crate::clipboard;
 use crate::config::save_theme;
 use crate::keys::Key;
@@ -42,6 +42,7 @@ pub struct Runtime {
     jobs: Vec<AbortHandle>,
     hover: Option<AbortHandle>,
     preview: Option<AbortHandle>,
+    measure: Option<AbortHandle>,
     home: Option<PathBuf>,
     cwd: PathBuf,
 }
@@ -55,6 +56,7 @@ impl Runtime {
             jobs: vec![],
             hover: None,
             preview: None,
+            measure: None,
             home,
             cwd,
         }
@@ -146,6 +148,24 @@ impl Runtime {
                 self.jobs.drain(..).for_each(|j| j.abort());
                 self.job_stores.clear();
             }
+            Effect::Measure { epoch, id, targets, mut stats } => {
+                self.stop_measure();
+                let Some(store) = self.stores.get(&epoch).cloned() else {
+                    return;
+                };
+                let task = tokio::spawn(async move {
+                    let result = store
+                        .measure(&targets, &mut stats, |so_far| {
+                            let stats = Box::new(so_far.clone());
+                            let _ = tx.send(Msg::Measured { id, stats, scan: Scan::Running });
+                        })
+                        .await;
+                    let scan = result.map_or_else(Scan::Failed, |()| Scan::Done);
+                    let _ = tx.send(Msg::Measured { id, stats, scan });
+                });
+                self.measure = Some(task.abort_handle());
+            }
+            Effect::StopMeasure => self.stop_measure(),
             Effect::Profiles { epoch, conn } => {
                 let home = self.home.clone();
                 tokio::spawn(async move {
@@ -180,6 +200,12 @@ impl Runtime {
                 };
                 let _ = tx.send(note);
             }
+        }
+    }
+
+    fn stop_measure(&mut self) {
+        if let Some(task) = self.measure.take() {
+            task.abort();
         }
     }
 

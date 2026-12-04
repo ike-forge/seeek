@@ -10,6 +10,7 @@ pub mod preview;
 pub mod run;
 pub mod s3;
 pub mod settings;
+pub mod stats;
 pub mod text;
 pub mod theme;
 pub mod ui;

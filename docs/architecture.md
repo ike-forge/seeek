@@ -12,6 +12,7 @@ every result comes back as a `Msg`. `ui.rs` draws and decides nothing;
 | `s3.rs` | AWS SDK: listing, ranged reads, download plans, downloads |
 | `location.rs` | URIs, and the mapping of keys to local paths |
 | `preview.rs` | bytes to styled lines |
+| `stats.rs` | totals over listed objects |
 | `pager.rs` | the preview's cursor, selection, search and scroll |
 | `theme.rs` | roles and palettes |
 
@@ -22,6 +23,8 @@ every result comes back as a `Msg`. `ui.rs` draws and decides nothing;
   listings and previews a request id.
 - **Slides count frames, not time**: the runtime sends `Msg::Frame` every
   16 ms while one runs, so `app.rs` stays clock-free; `transition` 0 skips it.
+- **Info keeps totals, not keys**: distinct extensions are capped, so memory
+  does not grow with the listing. One scan runs at a time.
 - **Previews are bounded and debounced**: `preview_bytes` from the start of the
   object, 120 ms after the cursor rests.
 - **Object content and keys are hostile.** Text passes `text::clean` before it

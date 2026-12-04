@@ -10,6 +10,7 @@ twice.
 | `w`, `ctrl-e` | download | vim's write; `ctrl-e` is LazyDB's export |
 | `Space`, `v` `V` | mark, visual range; in the preview, select characters, lines | yazi, vim |
 | `w` `b` `e` `0` `$` | in the preview: by word, to the line's ends | vim |
+| `i` `I` | statistics of the entry or marks / of the open location | free (IntelliJ's `ctrl-i` arrives as `Tab`); shifted is the stronger variant |
 | `y` | yank the `s3://` URI; in the log, the line; in the preview, the selection, else the line. Spends marks and range, flashes what it took; a zoomed preview hides the rows, so a URI yank toasts there | vim |
 | `/` | filter the list (fuzzy: `scor nvi` keeps `scoring-nvidia-…`), search the pickers, and the preview incrementally | vim |
 | `n` `N` | next / previous match | vim |
@@ -50,6 +51,6 @@ twice.
 
 ## Budget
 
-- Letters free: `a d f i m o p t u x`; `b e` only outside the preview
-- Shifted free: `A B C E F H I M O P Q R T U W X Y Z`
+- Letters free: `a d f m o p t u x`; `b e` only outside the preview
+- Shifted free: `A B C E F H M O P Q R T U W X Y Z`
 - Chords free: `f k l n r v y`; `ctrl-u` and `ctrl-w` edit inside text input
