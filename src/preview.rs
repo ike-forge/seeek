@@ -649,6 +649,15 @@ fn markdown(body: &str, width: usize) -> Vec<Line> {
 
 /// At word boundaries where there is one; a longer word is split.
 pub fn wrap_line(line: &Line, max: usize) -> Vec<Line> {
+    break_line(line, max, true)
+}
+
+/// As [`wrap_line`], but keeping the blanks at the breaks: the parts add up.
+pub fn split_line(line: &Line, max: usize) -> Vec<Line> {
+    break_line(line, max, false)
+}
+
+fn break_line(line: &Line, max: usize, trim: bool) -> Vec<Line> {
     let max = max.max(1);
     let mut out: Vec<Line> = Vec::new();
     let mut current: Line = Vec::new();
@@ -665,7 +674,7 @@ pub fn wrap_line(line: &Line, max: usize) -> Vec<Line> {
                 used += w;
                 continue;
             }
-            if used > 0 && word.trim().is_empty() {
+            if trim && used > 0 && word.trim().is_empty() {
                 out.push(std::mem::take(&mut current));
                 used = 0;
                 continue;

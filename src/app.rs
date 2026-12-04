@@ -11,7 +11,8 @@ use crate::fuzzy::Fuzzy;
 use crate::keys::{Action, Key, Keymap, SPECS, Spec, spec_of};
 use crate::layout;
 use crate::location::Location;
-use crate::preview::{Doc, Line, Tab, wrap_line};
+use crate::pager::{self, Pager, Select, Word};
+use crate::preview::{Doc, Tab};
 use crate::s3::{Entry, Failure, Head, Kind, Page, Plan, Target};
 use crate::text::{self, Input, shell};
 use crate::theme::{Depth, Ground, Theme, hex};
@@ -289,6 +290,8 @@ pub enum Lit {
     /// Entry keys of the current listing.
     Rows(BTreeSet<String>),
     Log(usize),
+    /// Text of the preview.
+    Text(pager::Range),
 }
 
 pub struct Flash {
@@ -325,11 +328,9 @@ pub struct App {
     pub tab: Tab,
     pub wrap: bool,
     pub zoom: bool,
-    pub lines: Vec<Line>,
-    pub scroll: usize,
+    pub pager: Pager,
     pub search: Input,
     pub searching: bool,
-    pub matches: Vec<usize>,
     pub overlay: Option<Overlay>,
     /// The connection is still to be picked; nothing is contacted until then.
     pub choosing: bool,
@@ -401,11 +402,9 @@ pub fn start(boot: Boot) -> (App, Vec<Effect>) {
         cache: vec![],
         tab: Tab::Preview,
         zoom: false,
-        lines: vec![],
-        scroll: 0,
+        pager: Pager::default(),
         search: Input::default(),
         searching: false,
-        matches: vec![],
         overlay: (!notes.is_empty()).then_some(Overlay::Diagnostics { scroll: 0 }),
         choosing,
         wanted,
@@ -522,6 +521,20 @@ impl App {
             self.say(Tone::Success, format!("copied {}", uris.len()));
         }
         self.light(Lit::Rows(keys), fx);
+    }
+
+    fn yank_text(&mut self, fx: &mut Vec<Effect>) {
+        if let Some((text, range)) = self.pager.yank() {
+            fx.push(Effect::Yank(text));
+            self.light(Lit::Text(range), fx);
+        }
+    }
+
+    /// A flash of text means nothing once other text is shown.
+    fn unlight(&mut self) {
+        if matches!(self.flash, Some(Flash { lit: Lit::Text(_), .. })) {
+            self.flash = None;
+        }
     }
 
     fn light(&mut self, lit: Lit, fx: &mut Vec<Effect>) {
@@ -788,7 +801,8 @@ impl App {
         if id == current && entry.kind == Kind::Object {
             return;
         }
-        self.scroll = 0;
+        self.pager = Pager::default();
+        self.unlight();
         self.search = Input::default();
         self.searching = false;
         self.hover += 1;
@@ -859,20 +873,18 @@ impl App {
 
     /// Lines as the panel draws them; asks for a new rendering when the width changed.
     fn relayout(&mut self, fx: &mut Vec<Effect>) {
-        let width = self.areas().preview_width();
-        self.lines = match self.preview.as_ref().map(|p| &p.shown) {
-            Some(Shown::Ready { doc, .. }) => {
-                let lines = doc.lines(self.tab);
-                if self.wrap {
-                    lines.iter().flat_map(|l| wrap_line(l, width)).collect()
-                } else {
-                    lines.to_vec()
-                }
-            }
-            _ => vec![],
+        let areas = self.areas();
+        let width = areas.preview_width();
+        let lines = match self.preview.as_ref().map(|p| &p.shown) {
+            Some(Shown::Ready { doc, .. }) => doc.lines(self.tab),
+            _ => &[],
         };
-        self.scroll_to(self.scroll);
-        self.find();
+        let cells = usize::from(areas.preview.width.saturating_sub(2));
+        self.pager.set(lines, self.wrap.then_some(width), areas.preview_rows(), cells);
+        if self.focus == Focus::Preview {
+            self.pager.follow();
+        }
+        self.pager.find(&self.search.text);
         let request = self.id();
         let (epoch, bucket) = (self.epoch, self.at.bucket.clone());
         if let Some(preview) = &mut self.preview
@@ -892,35 +904,14 @@ impl App {
         }
     }
 
-    fn scroll_to(&mut self, to: usize) {
-        let rows = self.areas().preview_rows();
-        self.scroll = to.min(self.lines.len().saturating_sub(rows));
-    }
-
-    fn find(&mut self) {
-        let query = self.search.text.to_lowercase();
-        self.matches = if query.is_empty() {
-            vec![]
-        } else {
-            let text = |l: &Line| l.iter().map(|s| s.text.to_lowercase()).collect::<String>();
-            (0..self.lines.len()).filter(|i| text(&self.lines[*i]).contains(&query)).collect()
-        };
-    }
-
     fn next_match(&mut self, forward: bool) {
-        let bottom = self.lines.len().saturating_sub(self.areas().preview_rows());
-        // Matches below the last scroll position are already on screen there.
-        let past = |m: &&usize| (**m).min(bottom) > self.scroll;
-        let before = |m: &&usize| (**m).min(bottom) < self.scroll;
-        let hit = if forward {
-            self.matches.iter().find(past).or(self.matches.first())
-        } else {
-            self.matches.iter().rev().find(before).or(self.matches.last())
-        };
-        match hit.copied() {
-            Some(line) => self.scroll_to(line),
-            None => self.say(Tone::Info, "no match; / searches the preview"),
+        if !self.pager.next_match(forward) {
+            self.say(Tone::Info, "no match; / searches the preview");
         }
+    }
+
+    fn half_preview(&self) -> usize {
+        (self.areas().preview_rows() / 2).max(1)
     }
 
     /// Until a connection is picked, its picker is all there is; diagnostics go first.
@@ -960,7 +951,7 @@ impl App {
             self.say(Tone::Info, why);
             return;
         }
-        if self.focus == Focus::Preview && self.scroll_action(action, fx) {
+        if self.focus == Focus::Preview && self.preview_action(action, fx) {
             return;
         }
         let page = (self.areas().rows() / 2).max(1);
@@ -1004,7 +995,7 @@ impl App {
                     self.step(self.cursor + 1, fx);
                 }
             }
-            Action::Visual => {
+            Action::Visual | Action::VisualLine => {
                 self.anchor = match self.anchor {
                     Some(_) => {
                         self.marks = self
@@ -1017,6 +1008,8 @@ impl App {
                     None => Some(self.cursor),
                 };
             }
+            // Handled by the focused preview, and unavailable elsewhere.
+            Action::WordNext | Action::WordBack | Action::WordEnd | Action::LineStart | Action::LineEnd => {}
             Action::Yank => self.yank(fx),
             Action::Download => {
                 let targets = self.selection();
@@ -1026,7 +1019,8 @@ impl App {
             Action::Filter if self.focus == Focus::Preview => {
                 self.search = Input::default();
                 self.searching = true;
-                self.find();
+                self.pager.deselect();
+                self.pager.begin_search();
             }
             Action::Filter => {
                 self.anchor = None;
@@ -1051,11 +1045,8 @@ impl App {
                 self.refresh(fx);
                 self.say(Tone::Info, "refreshing");
             }
-            Action::ScrollDown => self.scroll_to(self.scroll + (self.areas().preview_rows() / 2).max(1)),
-            Action::ScrollUp => {
-                let by = (self.areas().preview_rows() / 2).max(1);
-                self.scroll_to(self.scroll.saturating_sub(by));
-            }
+            Action::ScrollDown => self.pager.scroll_to(self.pager.scroll + self.half_preview()),
+            Action::ScrollUp => self.pager.scroll_to(self.pager.scroll.saturating_sub(self.half_preview())),
             Action::NextTab | Action::PrevTab if self.preview.is_some() => {
                 let at = Tab::ALL.iter().position(|t| *t == self.tab).unwrap_or(0);
                 let by = if action == Action::NextTab { 1 } else { 2 };
@@ -1116,7 +1107,8 @@ impl App {
 
     fn set_tab(&mut self, tab: Tab, fx: &mut Vec<Effect>) {
         self.tab = tab;
-        self.scroll = 0;
+        self.pager = Pager::default();
+        self.unlight();
         self.relayout(fx);
     }
 
@@ -1142,37 +1134,55 @@ impl App {
             self.zoom = true;
             self.relayout(fx);
         }
+        // `J` and `K` may have scrolled past the cursor.
+        self.pager.scroll_to(self.pager.scroll);
     }
 
     fn focus_objects(&mut self, fx: &mut Vec<Effect>) {
         self.focus = Focus::Objects;
+        self.pager.deselect();
         if self.zoom {
             self.zoom = false;
             self.relayout(fx);
         }
     }
 
-    fn scroll_action(&mut self, action: Action, fx: &mut Vec<Effect>) -> bool {
-        let page = (self.areas().preview_rows() / 2).max(1);
+    fn preview_action(&mut self, action: Action, fx: &mut Vec<Effect>) -> bool {
+        let page = isize::try_from(self.half_preview()).unwrap_or(1);
         match action {
-            Action::Down => self.scroll_to(self.scroll + 1),
-            Action::Up => self.scroll_to(self.scroll.saturating_sub(1)),
-            Action::HalfDown => self.scroll_to(self.scroll + page),
-            Action::HalfUp => self.scroll_to(self.scroll.saturating_sub(page)),
-            Action::Top => self.scroll_to(0),
-            Action::Bottom => self.scroll_to(usize::MAX),
-            Action::Parent => self.focus_objects(fx),
-            // Enter on a prefix still descends; on an object there is nothing further in.
-            Action::Open => return self.entry().is_none_or(|e| e.kind == Kind::Object),
+            Action::Down => self.pager.vertical(1),
+            Action::Up => self.pager.vertical(-1),
+            Action::HalfDown => self.pager.page(page),
+            Action::HalfUp => self.pager.page(-page),
+            Action::Top => self.pager.goto_row(0),
+            Action::Bottom => self.pager.goto_row(usize::MAX),
+            Action::Parent => {
+                if !self.pager.back() {
+                    self.focus_objects(fx);
+                }
+            }
+            // Enter on a prefix still descends.
+            Action::Open if self.entry().is_none_or(|e| e.kind == Kind::Object) => self.pager.forward(),
+            Action::WordNext => self.pager.word(Word::Next),
+            Action::WordBack => self.pager.word(Word::Back),
+            Action::WordEnd => self.pager.word(Word::End),
+            Action::LineStart => self.pager.line_start(),
+            Action::LineEnd => self.pager.line_end(),
+            Action::Visual => self.pager.select(Select::Chars),
+            Action::VisualLine => self.pager.select(Select::Lines),
+            Action::Yank => self.yank_text(fx),
             _ => return false,
         }
         true
     }
 
     fn escape(&mut self, fx: &mut Vec<Effect>) {
+        if self.focus == Focus::Preview && self.pager.deselect() {
+            return;
+        }
         if !self.search.text.is_empty() {
             self.search = Input::default();
-            self.find();
+            self.pager.find("");
         } else if self.focus == Focus::Preview {
             self.focus_objects(fx);
         } else if self.anchor.is_some() {
@@ -1189,11 +1199,19 @@ impl App {
     pub fn unavailable(&self, action: Action) -> Option<&'static str> {
         let objects = self.focus == Focus::Objects;
         match action {
-            Action::Download | Action::Yank if self.selection().is_empty() => Some("nothing selected"),
-            Action::Mark | Action::Visual if !objects => Some("leave the preview first: press h"),
+            Action::Yank if !objects && self.pager.rows.is_empty() => Some("nothing to copy"),
+            Action::Download | Action::Yank if objects && self.selection().is_empty() => {
+                Some("nothing selected")
+            }
+            Action::Mark if !objects => Some("leave the preview first: press esc"),
+            Action::WordNext | Action::WordBack | Action::WordEnd | Action::LineStart | Action::LineEnd
+                if objects =>
+            {
+                Some("enter a text object first: press l")
+            }
             Action::Back if self.history.is_empty() => Some("no earlier location"),
             Action::Parent if objects && self.at.is_root() => Some("already at the list of buckets"),
-            Action::Next | Action::Prev if self.matches.is_empty() => {
+            Action::Next | Action::Prev if self.pager.matches.is_empty() => {
                 Some("no search matches: open a text object and press /")
             }
             Action::Cancel if self.jobs.is_empty() => Some("no download is running"),
@@ -1521,15 +1539,15 @@ impl App {
                 Key::Esc => {
                     self.searching = false;
                     self.search = Input::default();
-                    self.find();
+                    self.pager.cancel_search();
                 }
-                Key::Enter => self.searching = false,
+                Key::Enter => {
+                    self.searching = false;
+                    self.pager.end_search();
+                }
                 _ => {
                     if edit(&mut self.search, key) {
-                        self.find();
-                        if let Some(line) = self.matches.first() {
-                            self.scroll_to(*line);
-                        }
+                        self.pager.search(&self.search.text);
                     }
                 }
             }
@@ -1567,7 +1585,7 @@ impl App {
             self.text_input(key, fx);
             return;
         }
-        if let Some(action) = self.keymap.action(key) {
+        if let Some(action) = self.keymap.action(key, self.focus == Focus::Preview) {
             if typing {
                 self.filtering = false;
                 self.searching = false;
@@ -1587,7 +1605,7 @@ impl App {
             Some(_) => {}
             None if self.searching => {
                 self.search.insert(text);
-                self.find();
+                self.pager.search(&self.search.text);
             }
             None if self.filtering => {
                 self.filter.insert(text);
@@ -1612,8 +1630,8 @@ impl App {
         let objects = layout::within(areas.objects, x, y);
         let preview = layout::within(areas.preview, x, y);
         match kind {
-            Mouse::ScrollDown if preview => self.scroll_to(self.scroll + 3),
-            Mouse::ScrollUp if preview => self.scroll_to(self.scroll.saturating_sub(3)),
+            Mouse::ScrollDown if preview => self.pager.scroll_to(self.pager.scroll + 3),
+            Mouse::ScrollUp if preview => self.pager.scroll_to(self.pager.scroll.saturating_sub(3)),
             Mouse::ScrollDown if objects => self.step(self.cursor + 3, fx),
             Mouse::ScrollUp if objects => self.step(self.cursor.saturating_sub(3), fx),
             Mouse::ScrollDown | Mouse::ScrollUp => {}
@@ -1633,10 +1651,18 @@ impl App {
                     .flatten();
                 match tab {
                     Some(tab) => self.set_tab(tab, fx),
-                    None => self.focus_preview(fx),
+                    None => {
+                        self.focus_preview(fx);
+                        let inside = x > areas.preview.x && y > areas.preview.y;
+                        if self.focus == Focus::Preview && inside {
+                            let at = |v: u16, edge: u16| usize::from(v - edge - 1);
+                            self.pager.click(at(y, areas.preview.y), at(x, areas.preview.x));
+                        }
+                    }
                 }
             }
             Mouse::Click | Mouse::Double if layout::within(areas.parent, x, y) => {
+                self.focus_objects(fx);
                 self.perform(Action::Parent, fx);
             }
             Mouse::Click | Mouse::Double if y == areas.bar.y => {
@@ -1736,8 +1762,8 @@ impl App {
     pub fn bar(&self) -> Vec<(String, &'static str, Action)> {
         let mut actions = vec![];
         if self.focus == Focus::Preview {
-            actions.extend([Action::Filter]);
-            if !self.matches.is_empty() {
+            actions.extend([Action::Visual, Action::VisualLine, Action::Yank, Action::Filter]);
+            if !self.pager.matches.is_empty() {
                 actions.extend([Action::Next, Action::Prev]);
             }
             actions.extend([Action::NextTab, Action::Wrap, Action::Zoom, Action::Download]);
@@ -1754,8 +1780,14 @@ impl App {
         if self.focus == Focus::Objects {
             actions.extend([Action::Refresh, Action::Goto, Action::Connections]);
         }
-        let mut bar: Vec<_> =
-            actions.into_iter().map(|a| (self.keymap.label(a).to_owned(), spec_of(a).name, a)).collect();
+        let preview = self.focus == Focus::Preview;
+        let mut bar: Vec<_> = actions
+            .into_iter()
+            .map(|a| {
+                let name = if a == Action::Yank && !preview { "copy URI" } else { spec_of(a).name };
+                (self.keymap.label_in(a, preview).to_owned(), name, a)
+            })
+            .collect();
         let stuck = !self.marks.is_empty() || self.anchor.is_some() || !self.filter.text.is_empty();
         if stuck || self.focus == Focus::Preview {
             bar.insert(0, ("esc".into(), spec_of(Action::Escape).name, Action::Escape));

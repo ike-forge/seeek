@@ -194,7 +194,7 @@ async fn browses_previews_and_downloads() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = Session::new("docs/reports/2026/", dir.path());
     s.until(|a| a.visible.len() == 2).await;
-    s.until(|a| a.lines.first().is_some_and(|l| l[0].text == "february")).await;
+    s.until(|a| a.pager.rows.first().is_some_and(|r| r.spans[0].text == "february")).await;
     s.keys("w");
     let Some(Overlay::Download { input, .. }) = &s.app.overlay else { panic!() };
     assert_eq!(input.text, format!("{}/february.txt", dir.path().display()));

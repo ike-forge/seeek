@@ -11,6 +11,7 @@ use s3ek::app::{App, Boot, Effect, Focus, Mouse, Msg, Overlay, start};
 use s3ek::config::{Config, Sources};
 use s3ek::keys::{Action, Key, SPECS};
 use s3ek::location::Location;
+use s3ek::pager::Pos;
 use s3ek::preview;
 use s3ek::s3::{Entry, Failure, Head, Kind, Page, Plan};
 use s3ek::theme::Depth;
@@ -281,15 +282,55 @@ fn the_preview_renders_searches_and_lets_go() {
     assert_eq!(a.focus, Focus::Preview);
     assert!(frame(&a).contains("# Title"));
     keys(&mut a, "/find\n");
-    let first = a.matches.len();
-    assert!(first > 10);
-    let at = a.scroll;
+    assert!(a.pager.matches.len() > 10);
+    let at = a.pager.cursor;
+    assert_eq!(at, Pos { line: 2, col: 0 });
     keys(&mut a, "n");
-    assert!(a.scroll > at);
+    assert!(a.pager.cursor > at);
     keys(&mut a, "\u{1b}");
-    assert!(a.matches.is_empty() && a.focus == Focus::Preview);
+    assert!(a.pager.matches.is_empty() && a.focus == Focus::Preview);
     keys(&mut a, "\u{1b}");
     assert_eq!(a.focus, Focus::Objects);
+}
+
+#[test]
+fn the_preview_has_a_cursor_that_selects_and_yanks() {
+    let mut a = app();
+    keys(&mut a, "j\n");
+    keys(&mut a, "jjwve");
+    let (text, id) = yanked(&keys(&mut a, "y"));
+    assert_eq!(text, "me");
+    assert_eq!((a.pager.cursor, a.pager.selection()), (Pos { line: 2, col: 5 }, None));
+    assert!(a.flash.is_some() && a.toast.is_none());
+    a.update(Msg::FlashDone(id));
+    keys(&mut a, "ggVjj");
+    assert_eq!(yanked(&keys(&mut a, "y")).0, "# Title\n\nfind me");
+    // `h` walks left, and leaves only from the first column.
+    keys(&mut a, "lh");
+    assert_eq!(a.focus, Focus::Preview);
+    keys(&mut a, "vl\u{1b}");
+    assert!(a.focus == Focus::Preview && a.pager.selection().is_none());
+    keys(&mut a, "0h");
+    assert_eq!(a.focus, Focus::Objects);
+}
+
+#[test]
+fn search_follows_the_typing_and_escape_goes_back() {
+    let mut a = app();
+    keys(&mut a, "j\n");
+    keys(&mut a, "/me");
+    assert_eq!(a.pager.cursor, Pos { line: 2, col: 5 });
+    keys(&mut a, "\u{1b}");
+    assert_eq!(a.pager.cursor, Pos::default());
+}
+
+#[test]
+fn a_click_places_the_preview_cursor() {
+    let mut a = app();
+    keys(&mut a, "j");
+    let preview = a.areas().preview;
+    a.update(Msg::Mouse(Mouse::Click, preview.x + 4, preview.y + 3));
+    assert_eq!((a.focus, a.pager.cursor), (Focus::Preview, Pos { line: 2, col: 3 }));
 }
 
 #[test]

@@ -37,6 +37,12 @@ pub enum Action {
     Filter,
     Mark,
     Visual,
+    VisualLine,
+    WordNext,
+    WordBack,
+    WordEnd,
+    LineStart,
+    LineEnd,
     Yank,
     Sort,
     Reverse,
@@ -71,6 +77,8 @@ pub struct Spec {
     pub help: &'static str,
     pub group: &'static str,
     pub remap: bool,
+    /// Bound only while the preview has the focus, where it shadows the others.
+    pub preview: bool,
 }
 
 const fn spec(
@@ -81,11 +89,17 @@ const fn spec(
     group: &'static str,
     help: &'static str,
 ) -> Spec {
-    Spec { action, id, keys, name, help, group, remap: true }
+    Spec { action, id, keys, name, help, group, remap: true, preview: false }
 }
 
 const fn fixed(mut s: Spec) -> Spec {
     s.remap = false;
+    s
+}
+
+const fn cursor(action: Action, id: &'static str, keys: &'static [&'static str], name: &'static str) -> Spec {
+    let mut s = fixed(spec(action, id, keys, name, "Preview", "in the focused preview"));
+    s.preview = true;
     s
 }
 
@@ -104,12 +118,39 @@ pub const SPECS: &[Spec] = &[
         &["l", "enter", "right"],
         "open",
         "Objects",
-        "enter the bucket or prefix, or read a text object",
+        "enter the bucket or prefix, or read a text object; right in the preview",
     )),
-    fixed(spec(Action::Parent, "parent", &["h", "left", "backspace"], "parent", "Objects", "up one level")),
+    fixed(spec(
+        Action::Parent,
+        "parent",
+        &["h", "left", "backspace"],
+        "parent",
+        "Objects",
+        "up one level; left in the preview, out of it at column 0",
+    )),
     spec(Action::Mark, "mark", &["space"], "mark", "Objects", "select or unselect this entry"),
-    spec(Action::Visual, "visual", &["v"], "visual select", "Objects", "select a range of rows"),
-    spec(Action::Yank, "yank", &["y"], "copy URI", "Objects", "yank the s3:// URI to the clipboard"),
+    spec(
+        Action::Visual,
+        "visual",
+        &["v"],
+        "visual select",
+        "Objects",
+        "select rows, or characters in the preview",
+    ),
+    spec(Action::VisualLine, "visual_line", &["V"], "visual lines", "Preview", "select whole lines"),
+    spec(
+        Action::Yank,
+        "yank",
+        &["y"],
+        "copy",
+        "Objects",
+        "yank the s3:// URI, or the preview's selection or line",
+    ),
+    cursor(Action::WordNext, "word_next", &["w"], "next word"),
+    cursor(Action::WordBack, "word_back", &["b"], "previous word"),
+    cursor(Action::WordEnd, "word_end", &["e"], "end of word"),
+    cursor(Action::LineStart, "line_start", &["0"], "start of line"),
+    cursor(Action::LineEnd, "line_end", &["$"], "end of line"),
     fixed(spec(
         Action::Filter,
         "filter",
@@ -207,6 +248,7 @@ const RESERVED: &[char] = &['a', 'b', 's', 'q', 'z', 'i', 'm', 'h', 'j', '['];
 #[derive(Debug, Clone)]
 pub struct Keymap {
     map: BTreeMap<Key, Action>,
+    preview: BTreeMap<Key, Action>,
     labels: BTreeMap<Action, String>,
 }
 
@@ -251,11 +293,16 @@ impl Keymap {
                 }
             }
         }
-        Self {
-            map: bound
+        let layer = |preview| {
+            bound
                 .iter()
+                .filter(|(a, _)| spec_of(**a).preview == preview)
                 .flat_map(|(a, keys)| keys.iter().filter_map(|k| Some((parse(k)?, *a))))
-                .collect(),
+                .collect()
+        };
+        Self {
+            map: layer(false),
+            preview: layer(true),
             labels: bound
                 .iter()
                 .map(|(a, keys)| (*a, keys.first().copied().unwrap_or("").to_owned()))
@@ -263,12 +310,26 @@ impl Keymap {
         }
     }
 
-    pub fn action(&self, key: Key) -> Option<Action> {
-        self.map.get(&key).copied()
+    pub fn action(&self, key: Key, preview: bool) -> Option<Action> {
+        self.preview.get(&key).filter(|_| preview).or_else(|| self.map.get(&key)).copied()
     }
 
     pub fn label(&self, action: Action) -> &str {
         self.labels.get(&action).map_or("", String::as_str)
+    }
+
+    /// As [`Self::label`], or the next key of the action where the preview
+    /// shadows that one.
+    pub fn label_in(&self, action: Action, preview: bool) -> &str {
+        let label = self.label(action);
+        if !preview || parse(label).is_none_or(|k| self.action(k, true) == Some(action)) {
+            return label;
+        }
+        spec_of(action)
+            .keys
+            .iter()
+            .find(|k| parse(k).is_some_and(|k| self.action(k, true) == Some(action)))
+            .map_or("", |k| k)
     }
 }
 
@@ -288,7 +349,7 @@ mod tests {
         for s in SPECS {
             for k in s.keys {
                 let key = parse(k).unwrap_or_else(|| panic!("{k}"));
-                assert_eq!(seen.insert(key, s.id), None, "{k}");
+                assert_eq!(seen.insert((s.preview, key), s.id), None, "{k}");
                 assert!(!matches!(key, Key::Ctrl(c) if RESERVED.contains(&c)), "{k}");
             }
         }
@@ -299,12 +360,14 @@ mod tests {
     fn remaps_swap_and_bad_ones_are_reported() {
         let (m, notes) = map(&[("sort", "S"), ("reverse", "s")]);
         assert!(notes.is_empty());
-        assert_eq!(m.action(Key::Char('S')), Some(Action::Sort));
+        assert_eq!(m.action(Key::Char('S'), false), Some(Action::Sort));
 
         let (m, notes) =
             map(&[("sort", "y"), ("escape", "x"), ("nope", "x"), ("wrap", "ctrl-b"), ("zoom", "??")]);
         assert_eq!(notes.len(), 5, "{notes:?}");
-        assert_eq!(m.action(Key::Char('s')), Some(Action::Sort));
-        assert_eq!(m.action(Key::Char('y')), Some(Action::Yank));
+        assert_eq!(m.action(Key::Char('s'), false), Some(Action::Sort));
+        assert_eq!(m.action(Key::Char('y'), false), Some(Action::Yank));
+        assert_eq!(m.action(Key::Char('w'), true), Some(Action::WordNext));
+        assert_eq!(m.label_in(Action::Download, true), "ctrl-e");
     }
 }
