@@ -6,7 +6,11 @@ to S3.
 
 ## Install
 
-Needs Rust 1.97 or later and a C compiler (for `aws-lc-rs`).
+```sh
+brew install ike-forge/tap/seeek
+```
+
+From source, with Rust 1.97 or later and a C compiler (for `aws-lc-rs`):
 
 ```sh
 cargo install --path . --locked

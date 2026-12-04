@@ -4,6 +4,8 @@ min_version = "2025.1.0"
 rust = { version = "1.99.0", profile = "default" }
 uv = "0.9.28"
 "aqua:EmbarkStudios/cargo-deny" = "0.20.2"
+# Generates release.yml; `dist-workspace.toml` pins the same version.
+"aqua:axodotdev/cargo-dist" = "0.33.1"
 
 [tasks.build]
 run = "cargo build"

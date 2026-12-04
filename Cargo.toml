@@ -6,6 +6,12 @@ rust-version = "1.97.1"
 publish = false
 license = "0BSD"
 description = "A yazi-like terminal explorer for S3"
+repository = "https://github.com/ike-forge/seeek"
+homepage = "https://github.com/ike-forge/seeek"
+
+# `publish = false` would otherwise exclude it from dist.
+[package.metadata.dist]
+dist = true
 
 [dependencies]
 anyhow = "1"
@@ -51,6 +57,10 @@ expect_used = "warn"
 codegen-units = 1
 lto = "thin"
 strip = true
+
+# cargo-dist builds release artifacts with this profile.
+[profile.dist]
+inherits = "release"
 
 # Grammars are unusably slow unoptimised.
 [profile.dev.package."*"]
