@@ -604,6 +604,7 @@ impl App {
     pub fn busy(&self) -> bool {
         self.toast.is_some()
             || !self.jobs.is_empty()
+            || matches!(&self.overlay, Some(Overlay::Info(i)) if matches!(i.scan, Scan::Running))
             || self.listings.values().any(|l| l.loading)
             || self.preview.as_ref().is_some_and(|p| matches!(p.shown, Shown::Loading))
     }

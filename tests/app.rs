@@ -153,6 +153,9 @@ fn info_counts_prefixes_until_closed() {
     a.update(Msg::Measured { id: id + 1, stats: Box::default(), scan: Scan::Done });
     a.update(Msg::Measured { id, stats, scan: Scan::Running });
     let shown = frame(&a);
+    assert!(a.busy(), "the spinner needs ticks");
+    a.update(Msg::Tick);
+    assert_ne!(frame(&a), shown, "the spinner turns");
     assert!(
         shown.contains("s3://b/dir/") && shown.contains("counting") && shown.contains("2.0K (2,048 B)"),
         "{shown}"

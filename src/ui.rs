@@ -42,6 +42,8 @@ enum Glyph {
     Ellipsis,
     Down,
     Dot,
+    Done,
+    Failed,
 }
 
 impl Level {
@@ -66,6 +68,8 @@ impl Level {
             Glyph::Ellipsis => ("…", "…", "~"),
             Glyph::Down => ("\u{f019}", "↓", "v"),
             Glyph::Dot => ("·", "·", "-"),
+            Glyph::Done => ("✓", "✓", "+"),
+            Glyph::Failed => ("✗", "✗", "!"),
         };
         match self {
             Self::Nerd => nerd,
@@ -76,6 +80,14 @@ impl Level {
 
     fn cut(self, text: &str, max: usize) -> String {
         truncate(text, max, self.glyph(Glyph::Ellipsis))
+    }
+
+    fn spinner(self, tick: u64) -> &'static str {
+        let frames: &[&str] = match self {
+            Self::Ascii => &["|", "/", "-", "\\"],
+            Self::Nerd | Self::Unicode => &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"],
+        };
+        frames[(tick % frames.len() as u64) as usize]
     }
 
     fn border(self) -> border::Set<'static> {
@@ -788,12 +800,12 @@ impl Ui<'_, '_> {
         let room = usize::from(inner.width).saturating_sub(1);
         let subject = self.level.cut(&info.subject, room);
         self.line(inner, 0, Line::from(self.span(Role::text_dim, format!(" {subject}"))), None);
-        let role = match info.scan {
-            Scan::Running => Role::info,
-            Scan::Done => Role::success,
-            Scan::Failed(_) => Role::error,
+        let (sign, role) = match info.scan {
+            Scan::Running => (self.level.spinner(self.app.ticks), Role::info),
+            Scan::Done => (self.level.glyph(Glyph::Done), Role::success),
+            Scan::Failed(_) => (self.level.glyph(Glyph::Failed), Role::error),
         };
-        let state = self.level.cut(&info.state(), room);
+        let state = self.level.cut(&format!("{sign} {}", info.state()), room);
         self.line(inner, 1, Line::from(self.span(role, format!(" {state}"))), None);
         let body = Self::below(inner, 3);
         let rows = info.rows();

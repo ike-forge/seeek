@@ -32,8 +32,8 @@ s3ek --config=./minio.toml
 - **Info** (`i`): object count, total, average and largest size, oldest and
   newest change, and totals per storage class and extension, for a prefix, a
   bucket or the marked entries; `I` for the open location. It lists everything
-  below, a request per 1000 keys, shows totals as they grow and stops when
-  closed. Old versions and unfinished multipart uploads are not counted.
+  below, a request per 1000 keys, shows totals as they grow beside a spinner and
+  stops when closed. Old versions and unfinished multipart uploads are not counted.
 - **Preview**: Markdown, HTML, JSON, CSV and TSV rendered, source code
   highlighted, gzip looked into, a hex dump for the rest. `[` and `]` switch
   between Preview, Raw and Info. A prefix shows its contents instead.
