@@ -50,6 +50,19 @@ pub fn size(bytes: u64) -> String {
     }
 }
 
+/// `1,234,567`.
+pub fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// UTC, `2026-01-31 12:34`. Days-to-date after Hinnant's `civil_from_days`.
 pub fn date(secs: i64) -> String {
     let days = secs.div_euclid(86_400) + 719_468;
@@ -151,6 +164,7 @@ mod tests {
             [0, 1023, 1024, 10_240, 1 << 20, 1_048_300].map(size),
             ["0B", "1023B", "1.0K", "10K", "1.0M", "1.0M"]
         );
+        assert_eq!([0, 999, 1000, 1_234_567].map(grouped), ["0", "999", "1,000", "1,234,567"]);
         assert_eq!(date(0), "1970-01-01 00:00");
         assert_eq!(date(951_827_696), "2000-02-29 12:34");
         assert_eq!(shell("a b'c"), r"'a b'\''c'");

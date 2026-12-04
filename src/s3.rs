@@ -13,7 +13,7 @@ use aws_credential_types::Credentials as Keys;
 use aws_runtime::env_config::file::{EnvConfigFileKind as ProfileFileKind, EnvConfigFiles as ProfileFiles};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
-use aws_sdk_s3::types::RequestPayer;
+use aws_sdk_s3::types::{Object, RequestPayer};
 use aws_smithy_http_client::tls;
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_types::os_shim_internal::{Env, Fs};
@@ -22,6 +22,7 @@ use tokio::sync::OnceCell;
 
 use crate::config::{Connection, Credentials};
 use crate::location::{Location, expand, relative_path};
+use crate::stats::Stats;
 use crate::text;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -308,12 +309,37 @@ impl Store {
         }
     }
 
-    /// Every object below a prefix.
+    /// Adds everything below the prefixes and buckets of `targets` to `stats`,
+    /// reporting after each page.
+    pub async fn measure(
+        &self,
+        targets: &[Target],
+        stats: &mut Stats,
+        mut progress: impl FnMut(&Stats),
+    ) -> Result<(), Failure> {
+        for target in targets.iter().filter(|t| t.kind != Kind::Object) {
+            self.walk(&target.bucket, &target.key, |page| {
+                for o in page {
+                    stats.add(
+                        o.key().unwrap_or_default(),
+                        unsigned(o.size()),
+                        o.last_modified().map(|t| t.secs()),
+                        o.storage_class().map_or("", |c| c.as_str()),
+                    );
+                }
+                progress(stats);
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Every object below a prefix, page by page.
     async fn walk(
         &self,
         bucket: &str,
         prefix: &str,
-        mut found: impl FnMut(&str, u64),
+        mut found: impl FnMut(&[Object]),
     ) -> Result<(), Failure> {
         let mut token = None;
         loop {
@@ -332,9 +358,7 @@ impl Store {
                 Err(e) if self.redirected(bucket, &e) => continue,
                 Err(e) => return Err(describe(&e)),
             };
-            for o in out.contents() {
-                found(o.key().unwrap_or_default(), unsigned(o.size()));
-            }
+            found(out.contents());
             token = out.next_continuation_token().map(str::to_owned);
             if out.is_truncated() != Some(true) || token.is_none() {
                 return Ok(());
@@ -377,18 +401,21 @@ impl Store {
             };
             let prefix = if target.kind == Kind::Bucket { "" } else { target.key.as_str() };
             let Plan { items, rejected, .. } = &mut plan;
-            self.walk(&target.bucket, prefix, |key, size| {
-                let rest = key.strip_prefix(prefix).unwrap_or(key);
-                match relative_path(rest) {
-                    Some(rel) => items.push(Item {
-                        bucket: target.bucket.clone(),
-                        key: key.to_owned(),
-                        size,
-                        path: root.join(rel),
-                    }),
-                    // Directory markers.
-                    None if size == 0 && (rest.is_empty() || rest.ends_with('/')) => {}
-                    None => rejected.push(key.to_owned()),
+            self.walk(&target.bucket, prefix, |page| {
+                for o in page {
+                    let (key, size) = (o.key().unwrap_or_default(), unsigned(o.size()));
+                    let rest = key.strip_prefix(prefix).unwrap_or(key);
+                    match relative_path(rest) {
+                        Some(rel) => items.push(Item {
+                            bucket: target.bucket.clone(),
+                            key: key.to_owned(),
+                            size,
+                            path: root.join(rel),
+                        }),
+                        // Directory markers.
+                        None if size == 0 && (rest.is_empty() || rest.ends_with('/')) => {}
+                        None => rejected.push(key.to_owned()),
+                    }
                 }
             })
             .await?;

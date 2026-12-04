@@ -6,12 +6,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use s3ek::app::{App, Boot, Effect, Msg, Overlay, start};
+use s3ek::app::{App, Boot, Effect, Msg, Overlay, Scan, start};
 use s3ek::config::{Config, Connection, Sources};
 use s3ek::keys::Key;
 use s3ek::location::Location;
 use s3ek::run::Runtime;
 use s3ek::s3::{Kind, Store, Target};
+use s3ek::stats::Stats;
 use s3ek::theme::Depth;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
@@ -65,6 +66,26 @@ async fn lists_buckets_prefixes_and_pages() {
         }
     }
     assert_eq!(total, 2500);
+}
+
+#[tokio::test]
+async fn measures_every_page_below_a_target() {
+    let bucket = Target { bucket: "bulk".into(), ..target(Kind::Bucket, "") };
+    let (mut stats, mut pages) = (Stats::default(), 0);
+    store().measure(&[bucket, target(Kind::Prefix, "reports/")], &mut stats, |_| pages += 1).await.unwrap();
+    assert_eq!(stats.total.objects, 2503, "the marker object is not counted");
+    assert!(pages >= 4);
+}
+
+#[tokio::test]
+async fn info_reaches_the_dialog() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::new("bulk", dir.path());
+    s.until(|a| !a.visible.is_empty()).await;
+    s.keys("I");
+    s.until(|a| matches!(&a.overlay, Some(Overlay::Info(i)) if matches!(i.scan, Scan::Done))).await;
+    let Some(Overlay::Info(info)) = &s.app.overlay else { panic!() };
+    assert_eq!(info.stats.total.objects, 2500);
 }
 
 #[tokio::test]

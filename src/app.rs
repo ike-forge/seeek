@@ -14,6 +14,7 @@ use crate::location::Location;
 use crate::pager::{self, Pager, Select, Word};
 use crate::preview::{Doc, Tab};
 use crate::s3::{Entry, Failure, Head, Kind, Page, Plan, Target};
+use crate::stats::Stats;
 use crate::text::{self, Input, shell};
 use crate::theme::{Depth, Ground, Theme, hex};
 
@@ -115,6 +116,47 @@ pub struct Job {
     pub phase: Phase,
 }
 
+#[derive(Debug, Clone)]
+pub enum Scan {
+    Running,
+    Done,
+    /// The totals cover only what was listed before it.
+    Failed(Failure),
+}
+
+/// Statistics of some targets, filled while they are listed.
+#[derive(Debug, Clone)]
+pub struct Info {
+    id: u64,
+    pub subject: String,
+    pub scan: Scan,
+    pub stats: Stats,
+    pub scroll: usize,
+}
+
+impl Info {
+    pub fn state(&self) -> String {
+        match &self.scan {
+            Scan::Running => "counting, totals so far".into(),
+            Scan::Done => "complete".into(),
+            Scan::Failed(e) => format!("incomplete: {}", e.message),
+        }
+    }
+
+    pub fn rows(&self) -> Vec<(String, String)> {
+        self.stats.report()
+    }
+
+    fn text(&self) -> String {
+        let mut out = format!("{}\n{}\n", self.subject, self.state());
+        for (label, value) in self.rows() {
+            out += format!("{label:<14} {value}").trim_end();
+            out.push('\n');
+        }
+        out
+    }
+}
+
 /// Opens for choosing; `/` starts a search, as in the panels.
 #[derive(Debug, Clone, Default)]
 pub struct Picker {
@@ -170,6 +212,7 @@ pub enum Overlay {
     Download { input: Input, targets: Vec<Target>, error: Option<String>, hints: Vec<String> },
     Conflict { job: u64, plan: Plan, cursor: usize },
     Quit,
+    Info(Box<Info>),
     Log { cursor: usize },
     Diagnostics { scroll: usize },
 }
@@ -223,6 +266,7 @@ pub enum Msg {
     Progress { job: u64, bytes: u64 },
     FileDone { job: u64, outcome: Result<bool, Failure> },
     JobDone { job: u64 },
+    Measured { id: u64, stats: Box<Stats>, scan: Scan },
     Profiles { epoch: u64, names: Vec<String> },
     Completed { input: String, matches: Vec<String> },
     Note(Tone, String),
@@ -274,6 +318,14 @@ pub enum Effect {
         job: u64,
     },
     Cancel,
+    /// Replaces the running one; `stats` holds what is known without listing.
+    Measure {
+        epoch: u64,
+        id: u64,
+        targets: Vec<Target>,
+        stats: Box<Stats>,
+    },
+    StopMeasure,
     Profiles {
         epoch: u64,
         conn: Connection,
@@ -1016,6 +1068,16 @@ impl App {
                 let input = Input::new(&self.default_path(&targets));
                 self.overlay = Some(Overlay::Download { input, targets, error: None, hints: vec![] });
             }
+            Action::Info => self.info(self.selection(), fx),
+            Action::InfoHere => {
+                let here = Target {
+                    kind: if self.at.prefix.is_empty() { Kind::Bucket } else { Kind::Prefix },
+                    bucket: self.at.bucket.clone(),
+                    key: self.at.prefix.clone(),
+                    size: 0,
+                };
+                self.info(vec![here], fx);
+            }
             Action::Filter if self.focus == Focus::Preview => {
                 self.search = Input::default();
                 self.searching = true;
@@ -1102,6 +1164,49 @@ impl App {
             Action::Quit if self.jobs.is_empty() => self.quit = true,
             Action::Quit => self.overlay = Some(Overlay::Quit),
             Action::ForceQuit => self.quit = true,
+        }
+    }
+
+    fn info(&mut self, targets: Vec<Target>, fx: &mut Vec<Effect>) {
+        let subject = match targets.as_slice() {
+            [one] => one.uri(),
+            many => format!("{} entries of {}", many.len(), self.at.uri()),
+        };
+        // Selected objects are in the listing already.
+        let mut stats = Stats::default();
+        for t in targets.iter().filter(|t| t.kind == Kind::Object) {
+            let listed = self.listing().and_then(|l| l.entries.iter().find(|e| e.key == t.key));
+            if let Some(e) = listed {
+                stats.add(&e.key, e.size, e.modified, &e.class);
+            }
+        }
+        let id = self.id();
+        let scan = if targets.iter().all(|t| t.kind == Kind::Object) {
+            Scan::Done
+        } else {
+            for t in targets.iter().filter(|t| t.kind != Kind::Object) {
+                let command = format!("s3 ls {} --recursive --summarize", shell(&t.uri()));
+                self.aws(command);
+            }
+            fx.push(Effect::Measure { epoch: self.epoch, id, targets, stats: Box::new(stats.clone()) });
+            Scan::Running
+        };
+        let info = Info { id, subject: text::clean(&subject), scan, stats, scroll: 0 };
+        self.overlay = Some(Overlay::Info(Box::new(info)));
+    }
+
+    fn measured(&mut self, id: u64, stats: Stats, scan: Scan) {
+        let Some(Overlay::Info(info)) = &mut self.overlay else {
+            return;
+        };
+        if info.id != id {
+            return;
+        }
+        info.stats = stats;
+        info.scan = scan;
+        if let Scan::Failed(e) = &info.scan {
+            let message = e.message.clone();
+            self.record(Tone::Error, message);
         }
     }
 
@@ -1200,7 +1305,9 @@ impl App {
         let objects = self.focus == Focus::Objects;
         match action {
             Action::Yank if !objects && self.pager.rows.is_empty() => Some("nothing to copy"),
-            Action::Download | Action::Yank if objects && self.selection().is_empty() => {
+            Action::Info if !objects => Some("leave the preview first: press esc"),
+            Action::InfoHere if self.at.is_root() => Some("open a bucket first"),
+            Action::Download | Action::Yank | Action::Info if objects && self.selection().is_empty() => {
                 Some("nothing selected")
             }
             Action::Mark if !objects => Some("leave the preview first: press esc"),
@@ -1443,6 +1550,17 @@ impl App {
                 Key::Esc | Key::Enter | Key::Char('n' | 'q') => return,
                 _ => {}
             },
+            Overlay::Info(info) if key == Key::Char('y') => {
+                fx.push(Effect::Yank(info.text()));
+                self.say(Tone::Success, "copied the summary");
+            }
+            Overlay::Info(info) => match key {
+                Key::Esc | Key::Enter | Key::Char('q') => {
+                    fx.push(Effect::StopMeasure);
+                    return;
+                }
+                _ => info.scroll = scrolled(info.scroll, key),
+            },
             Overlay::Log { cursor } if key == Key::Char('y') => {
                 if let Some((_, text)) = self.log.get(*cursor) {
                     fx.push(Effect::Yank(text.clone()));
@@ -1450,16 +1568,10 @@ impl App {
                 }
             }
             Overlay::Log { cursor: scroll } | Overlay::Diagnostics { scroll } => {
-                *scroll = match key {
-                    Key::Esc | Key::Enter | Key::Char('q') => return,
-                    Key::Char('g') | Key::Home => 0,
-                    Key::Char('G') | Key::End => usize::MAX,
-                    Key::Char('j') | Key::Down => scroll.saturating_add(1),
-                    Key::Char('k') | Key::Up => scroll.saturating_sub(1),
-                    Key::PageDown | Key::Ctrl('d') => scroll.saturating_add(10),
-                    Key::PageUp | Key::Ctrl('u') => scroll.saturating_sub(10),
-                    _ => *scroll,
-                };
+                if matches!(key, Key::Esc | Key::Enter | Key::Char('q')) {
+                    return;
+                }
+                *scroll = scrolled(*scroll, key);
             }
         }
         self.overlay = Some(overlay);
@@ -1472,6 +1584,7 @@ impl App {
         match &mut self.overlay {
             Some(Overlay::Log { cursor }) => *cursor = (*cursor).min(log.saturating_sub(1)),
             Some(Overlay::Diagnostics { scroll }) => *scroll = (*scroll).min(notes.saturating_sub(1)),
+            Some(Overlay::Info(info)) => info.scroll = info.scroll.min(info.rows().len().saturating_sub(1)),
             _ => {}
         }
     }
@@ -1676,7 +1789,9 @@ impl App {
 
     pub fn dialog_area(&self, overlay: &Overlay) -> Rect {
         let rows = match overlay {
-            Overlay::Palette(_) | Overlay::Log { .. } | Overlay::Diagnostics { .. } => usize::MAX,
+            Overlay::Palette(_) | Overlay::Info(_) | Overlay::Log { .. } | Overlay::Diagnostics { .. } => {
+                usize::MAX
+            }
             Overlay::Themes { .. } => self.themes.len(),
             // Unfiltered, so that typing does not resize it.
             Overlay::Connections(_) => self.connection_rows("").len().max(2),
@@ -1700,6 +1815,7 @@ impl App {
             Overlay::Download { .. } => &[(Key::Enter, "Download"), (Key::Tab, "Complete path")],
             Overlay::Conflict { .. } => &[(Key::Enter, "Confirm")],
             Overlay::Quit => &[(Key::Enter, "Stay"), (Key::Char('y'), "Quit")],
+            Overlay::Info(_) => &[(Key::Enter, "Close"), (Key::Char('y'), "Copy")],
             Overlay::Log { .. } => &[(Key::Char('y'), "Copy")],
             Overlay::Diagnostics { .. } => &[(Key::Enter, "Continue")],
         };
@@ -1768,7 +1884,11 @@ impl App {
             }
             actions.extend([Action::NextTab, Action::Wrap, Action::Zoom, Action::Download]);
         } else if self.entry().is_some() {
-            actions.extend([Action::Download, Action::Yank, Action::Mark, Action::Visual]);
+            actions.extend([Action::Download, Action::Yank]);
+            if self.entry().is_some_and(|e| e.kind != Kind::Object) || !self.marks.is_empty() {
+                actions.push(Action::Info);
+            }
+            actions.extend([Action::Mark, Action::Visual]);
             actions.push(Action::Sort);
             if self.preview.is_some() {
                 actions.push(Action::NextTab);
@@ -1904,6 +2024,7 @@ impl App {
                 }
             }
             Msg::JobDone { job } => self.job_done(job),
+            Msg::Measured { id, stats, scan } => self.measured(id, *stats, scan),
             Msg::Profiles { epoch, names } if epoch == self.epoch => self.profiles = names,
             Msg::Completed { input: asked, matches } => self.completed(&asked, matches),
             Msg::Note(tone, text) => self.say(tone, text),
@@ -1991,6 +2112,18 @@ impl App {
             }
         }
         *hints = if matches.len() > 1 { matches } else { vec![] };
+    }
+}
+
+fn scrolled(from: usize, key: Key) -> usize {
+    match key {
+        Key::Char('g') | Key::Home => 0,
+        Key::Char('G') | Key::End => usize::MAX,
+        Key::Char('j') | Key::Down => from.saturating_add(1),
+        Key::Char('k') | Key::Up => from.saturating_sub(1),
+        Key::PageDown | Key::Ctrl('d') => from.saturating_add(10),
+        Key::PageUp | Key::Ctrl('u') => from.saturating_sub(10),
+        _ => from,
     }
 }
 

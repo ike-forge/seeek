@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use s3ek::app::{App, Boot, Effect, Focus, Mouse, Msg, Overlay, start};
+use s3ek::app::{App, Boot, Effect, Focus, Mouse, Msg, Overlay, Scan, start};
 use s3ek::config::{Config, Sources};
 use s3ek::keys::{Action, Key, SPECS};
 use s3ek::location::Location;
@@ -141,6 +141,38 @@ fn prefixes_come_first_and_sorting_keeps_the_cursor() {
     assert_eq!(a.entry().unwrap().name, "a.md");
     keys(&mut a, "S");
     assert_eq!(names(&a), ["dir/", "a.md", "c.txt", "b.txt"]);
+}
+
+#[test]
+fn info_counts_prefixes_until_closed() {
+    let mut a = app();
+    let fx = keys(&mut a, "i");
+    let Some(Effect::Measure { id, targets, mut stats, .. }) = fx.into_iter().next() else { panic!() };
+    assert_eq!(targets[0].uri(), "s3://b/dir/");
+    stats.add("dir/x.csv", 2048, Some(0), "");
+    a.update(Msg::Measured { id: id + 1, stats: Box::default(), scan: Scan::Done });
+    a.update(Msg::Measured { id, stats, scan: Scan::Running });
+    let shown = frame(&a);
+    assert!(
+        shown.contains("s3://b/dir/") && shown.contains("counting") && shown.contains("2.0K (2,048 B)"),
+        "{shown}"
+    );
+    assert!(matches!(&keys(&mut a, "y")[..], [Effect::Yank(text)] if text.contains(".csv")));
+    assert!(matches!(&keys(&mut a, "\u{1b}")[..], [Effect::StopMeasure]));
+    assert!(a.overlay.is_none());
+}
+
+#[test]
+fn info_on_listed_objects_needs_no_listing() {
+    let mut a = app();
+    keys(&mut a, "j  ");
+    assert!(keys(&mut a, "i").is_empty());
+    let Some(Overlay::Info(info)) = &a.overlay else { panic!() };
+    assert!(matches!(info.scan, Scan::Done));
+    assert_eq!((info.stats.total.objects, info.stats.total.bytes), (2, 40));
+    keys(&mut a, "q");
+    let fx = keys(&mut a, "I");
+    assert!(matches!(&fx[..], [Effect::Measure { targets, .. }] if targets[0].uri() == "s3://b/p/"));
 }
 
 #[test]

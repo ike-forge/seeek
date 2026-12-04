@@ -9,7 +9,8 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::app::{
-    App, CONFLICT, Flash, Focus, Listing, Lit, Overlay, Phase, Picker, Shown, Tone, overlay_offset,
+    App, CONFLICT, Flash, Focus, Info, Listing, Lit, Overlay, Phase, Picker, Scan, Shown, Tone,
+    overlay_offset,
 };
 use crate::config::Choice;
 use crate::keys::Action;
@@ -748,6 +749,7 @@ impl Ui<'_, '_> {
                     format!("{} download(s) still running; unfinished files are discarded.", app.jobs.len());
                 self.line(inner, 0, Line::from(self.span(Role::warning, text)), None);
             }
+            Overlay::Info(info) => self.info(area, info),
             Overlay::Log { cursor } => {
                 let inner = self.dialog(area, "Command log");
                 if app.log.is_empty() {
@@ -777,6 +779,31 @@ impl Ui<'_, '_> {
                     self.wrapped(inner, &notes.join("\n"), Role::warning);
                 }
             }
+        }
+    }
+
+    /// What is counted and how far stay put; the totals scroll below them.
+    fn info(&mut self, area: Rect, info: &Info) {
+        let inner = self.dialog(area, "Info");
+        let room = usize::from(inner.width).saturating_sub(1);
+        let subject = self.level.cut(&info.subject, room);
+        self.line(inner, 0, Line::from(self.span(Role::text_dim, format!(" {subject}"))), None);
+        let role = match info.scan {
+            Scan::Running => Role::info,
+            Scan::Done => Role::success,
+            Scan::Failed(_) => Role::error,
+        };
+        let state = self.level.cut(&info.state(), room);
+        self.line(inner, 1, Line::from(self.span(role, format!(" {state}"))), None);
+        let body = Self::below(inner, 3);
+        let rows = info.rows();
+        let from = info.scroll.min(rows.len().saturating_sub(usize::from(body.height)));
+        for (y, (label, value)) in rows.into_iter().skip(from).take(usize::from(body.height)).enumerate() {
+            let line = Line::from(vec![
+                self.span(Role::text_dim, format!(" {label:<15}")),
+                self.span(Role::text, value),
+            ]);
+            self.line(body, y as u16, line, None);
         }
     }
 
