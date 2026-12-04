@@ -1,4 +1,4 @@
-# Agent instructions: s3ek
+# Agent instructions: seeek
 
 Read first; fetch the shared guidelines, do not rely on a copy:
 

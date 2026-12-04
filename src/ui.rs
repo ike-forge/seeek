@@ -723,7 +723,7 @@ impl Ui<'_, '_> {
                     .iter()
                     .map(|c| {
                         let (name, kind) = match c {
-                            Choice::Connection(n) => (n, "s3ek config"),
+                            Choice::Connection(n) => (n, "seeek config"),
                             Choice::Profile(n) => (n, "AWS profile"),
                         };
                         Line::from(vec![

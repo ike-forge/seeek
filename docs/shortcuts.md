@@ -40,11 +40,11 @@ twice.
 - A `y` without selection takes the line; there are no operators or counts.
 - `[` `]` `J` `K` act on the preview from the list, as in yazi: it always shows
   the list's cursor row.
-- `c` is connections, not create: s3ek creates nothing.
+- `c` is connections, not create: seeek creates nothing.
 
 ## Deliberately unbound
 
-- `d`, `a`, `e`, `R`, `u`: s3ek never writes to S3.
+- `d`, `a`, `e`, `R`, `u`: seeek never writes to S3.
 - `:`: there are no commands.
 - `x`: the palette already lists every action.
 - `ctrl-a`, `ctrl-b`, `ctrl-s`, `ctrl-q`, `ctrl-z`: the terminal's.

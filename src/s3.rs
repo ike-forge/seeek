@@ -443,7 +443,7 @@ impl Store {
         }
         let dir = item.path.parent().unwrap_or(Path::new("."));
         tokio::fs::create_dir_all(dir).await.map_err(io)?;
-        let part = Part(dir.join(format!(".s3ek-{}-{tag}.part", std::process::id())));
+        let part = Part(dir.join(format!(".seeek-{}-{tag}.part", std::process::id())));
         let mut body = loop {
             let sent = self
                 .client(&item.bucket)
@@ -546,7 +546,7 @@ async fn sdk_config(conn: &Connection, home: Option<&Path>) -> Result<SdkConfig,
             if secret.is_empty() {
                 return Err(Failure::new("access_key_id is set without secret_access_key"));
             }
-            loader = loader.credentials_provider(Keys::new(id, secret, token.clone(), None, "s3ek"));
+            loader = loader.credentials_provider(Keys::new(id, secret, token.clone(), None, "seeek"));
         }
         Credentials::Anonymous => loader = loader.no_credentials(),
     }

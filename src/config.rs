@@ -24,8 +24,8 @@ impl Layer {
         match self {
             Self::Default => "default",
             Self::User => "user config",
-            Self::Local => ".s3ek.toml",
-            Self::LocalOverride => ".s3ek.local.toml",
+            Self::Local => ".seeek.toml",
+            Self::LocalOverride => ".seeek.local.toml",
             Self::Connection => "connection",
             Self::Env => "environment",
             Self::Flag => "flag",
@@ -71,7 +71,7 @@ pub fn user_path(env: &BTreeMap<String, String>) -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| env.get("HOME").map(|h| Path::new(h).join(".config")))?;
-    Some(base.join("s3ek/config.toml"))
+    Some(base.join("seeek/config.toml"))
 }
 
 impl Config {
@@ -89,8 +89,8 @@ impl Config {
                 read(path, Layer::User, &mut files, &mut notes);
             }
             if let Some(dir) = sources.cwd.as_deref().and_then(|d| local_dir(d, sources.home.as_deref())) {
-                read(&dir.join(".s3ek.toml"), Layer::Local, &mut files, &mut notes);
-                read(&dir.join(".s3ek.local.toml"), Layer::LocalOverride, &mut files, &mut notes);
+                read(&dir.join(".seeek.toml"), Layer::Local, &mut files, &mut notes);
+                read(&dir.join(".seeek.local.toml"), Layer::LocalOverride, &mut files, &mut notes);
             }
         }
 
@@ -397,7 +397,7 @@ fn local_dir(start: &Path, home: Option<&Path>) -> Option<PathBuf> {
         if Some(dir) == home {
             return None;
         }
-        if dir.join(".s3ek.toml").is_file() || dir.join(".s3ek.local.toml").is_file() {
+        if dir.join(".seeek.toml").is_file() || dir.join(".seeek.local.toml").is_file() {
             return Some(dir.to_owned());
         }
         if dir.join(".git").exists() {
@@ -508,7 +508,7 @@ fn literal(setting: &Setting, value: &str) -> String {
 }
 
 pub fn example() -> String {
-    let mut out = String::from("# s3ek. Uncomment a line to change it.\n");
+    let mut out = String::from("# seeek. Uncomment a line to change it.\n");
     for s in SETTINGS {
         out += &format!("\n# {}\n# {} = {}\n", s.help, s.key, literal(s, s.default));
     }
@@ -580,7 +580,7 @@ mod tests {
     #[test]
     fn flag_beats_env_beats_connection_beats_file() {
         let file = "region='a'\nendpoint='http://file'\nbucket='f'\nprefix='f'\nconnection='x'\n[connections.x]\nregion='b'\nbucket='c'\nprefix='c'";
-        let c = load(file, &[("region", "d")], &[("S3EK_REGION", "c"), ("S3EK_BUCKET", "e")]);
+        let c = load(file, &[("region", "d")], &[("SEEEK_REGION", "c"), ("SEEEK_BUCKET", "e")]);
         assert_eq!(
             [c.get("region"), c.get("bucket"), c.get("prefix"), c.get("endpoint")],
             ["d", "e", "c", "http://file"]
@@ -634,11 +634,11 @@ mod tests {
         let sub = dir.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(
-            dir.path().join(".s3ek.toml"),
+            dir.path().join(".seeek.toml"),
             "bucket='b'\nregion='r'\nsecret_access_key='s'\nconfig_file='evil'",
         )
         .unwrap();
-        std::fs::write(dir.path().join(".s3ek.local.toml"), "region='mine'").unwrap();
+        std::fs::write(dir.path().join(".seeek.local.toml"), "region='mine'").unwrap();
         let c = Config::load(&Sources { cwd: Some(sub), ..Sources::default() }).unwrap();
         assert_eq!(
             [c.get("bucket"), c.get("region"), c.get("secret_access_key"), c.get("config_file")],

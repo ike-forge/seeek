@@ -58,7 +58,7 @@ impl Setting {
     }
 
     pub fn env(&self) -> String {
-        format!("S3EK_{}", self.key.to_uppercase())
+        format!("SEEEK_{}", self.key.to_uppercase())
     }
 
     pub fn check(&self, value: &str) -> Result<(), String> {

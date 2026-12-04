@@ -4,24 +4,26 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 use clap::{Arg, ArgAction, Command};
-use s3ek::app::Boot;
-use s3ek::config::{Config, Sources, example, user_path};
-use s3ek::location::Location;
-use s3ek::settings::{Kind, SETTINGS};
-use s3ek::theme::Depth;
+use seeek::app::Boot;
+use seeek::config::{Config, Sources, example, user_path};
+use seeek::location::Location;
+use seeek::settings::{Kind, SETTINGS};
+use seeek::theme::Depth;
 
 fn command() -> Command {
-    let mut command = Command::new("s3ek")
+    let mut command = Command::new("seeek")
         .version(env!("CARGO_PKG_VERSION"))
         .about("A yazi-like terminal explorer for S3")
-        .after_help("Every option is also a config key (underscores) and an environment variable (S3EK_...).")
+        .after_help(
+            "Every option is also a config key (underscores) and an environment variable (SEEEK_...).",
+        )
         .arg(Arg::new("location").value_name("s3://BUCKET/PREFIX").help("open here"))
         .arg(
             Arg::new("config")
                 .long("config")
                 .value_name("PATH")
                 .value_parser(clap::value_parser!(PathBuf))
-                .help("read only this config file [env: S3EK_CONFIG]"),
+                .help("read only this config file [env: SEEEK_CONFIG]"),
         )
         .arg(
             Arg::new("config-dump")
@@ -78,7 +80,7 @@ fn main() -> Result<()> {
     let explicit = matches
         .get_one::<PathBuf>("config")
         .cloned()
-        .or_else(|| env.get("S3EK_CONFIG").filter(|p| !p.is_empty()).map(PathBuf::from));
+        .or_else(|| env.get("SEEEK_CONFIG").filter(|p| !p.is_empty()).map(PathBuf::from));
     let flags = SETTINGS
         .iter()
         .filter_map(|s| Some((s.key.to_owned(), matches.get_one::<String>(s.key)?.clone())))
@@ -96,7 +98,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
-        bail!("s3ek needs a terminal; --help lists the options");
+        bail!("seeek needs a terminal; --help lists the options");
     }
     let boot = Boot {
         config,
@@ -107,7 +109,7 @@ fn main() -> Result<()> {
         cwd: cwd.to_string_lossy().into_owned(),
     };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    let result = runtime.block_on(s3ek::run::run(boot, home, cwd));
+    let result = runtime.block_on(seeek::run::run(boot, home, cwd));
     // Long enough for aborted downloads to remove their temporary files; a stuck
     // blocking task does not hold the exit.
     runtime.shutdown_timeout(std::time::Duration::from_millis(500));

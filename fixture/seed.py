@@ -24,7 +24,7 @@ def put(key, body, kind="binary/octet-stream", bucket="docs"):
 
 put("readme.md", "# Seek\n\nA *small* [guide](https://example.com).\n\n- one\n- two\n\n```rust\nfn main() {}\n```\n\n| name | size |\n|------|-----:|\n| a    | 10   |\n")
 put("page.html", "<html><body><h1>Hello</h1><p>Some <b>bold</b> text</p><ul><li>x</li></ul></body></html>", "text/html")
-put("data.json", '{"name":"s3ek","list":[1,2,3],"big":12345678901234567890123}')
+put("data.json", '{"name":"seeek","list":[1,2,3],"big":12345678901234567890123}')
 put("table.csv", "id,name,city\n1,Ann,Paris\n2,Bob,Rome\n")
 put("main.py", "def hello(name):\n    # greet\n    return f'hi {name}' * 2\n")
 put("blob.bin", os.urandom(4096))

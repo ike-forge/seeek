@@ -1,4 +1,4 @@
-# s3ek
+# seeek
 
 A terminal explorer for S3 and S3-compatible storage ("seek"): yazi's columns
 and vim's motions. Browse, preview and download. It never writes
@@ -17,10 +17,10 @@ Icons need a Nerd Font; without one set `glyphs = "unicode"` (or `"ascii"`).
 ## Use
 
 ```sh
-s3ek                                  # the default AWS profile
-s3ek --profile work s3://bucket/path
-s3ek --endpoint http://localhost:9000 --access-key-id ... --secret-access-key ...
-s3ek --config=./minio.toml
+seeek                                  # the default AWS profile
+seeek --profile work s3://bucket/path
+seeek --endpoint http://localhost:9000 --access-key-id ... --secret-access-key ...
+seeek --config=./minio.toml
 ```
 
 `?` lists and searches every command with its key. See
@@ -47,19 +47,19 @@ s3ek --config=./minio.toml
 
 ## Configuration
 
-`$XDG_CONFIG_HOME/s3ek/config.toml`, written on first run with every setting
+`$XDG_CONFIG_HOME/seeek/config.toml`, written on first run with every setting
 commented out. Lowest to highest:
 
 1. defaults
-2. the user file, or the one given by `--config` or `S3EK_CONFIG`
-3. `.s3ek.toml`, then `.s3ek.local.toml` (keep it out of git), in the nearest
+2. the user file, or the one given by `--config` or `SEEEK_CONFIG`
+3. `.seeek.toml`, then `.seeek.local.toml` (keep it out of git), in the nearest
    directory up to the repository root; skipped with `--config`
 4. the selected `[connections.<name>]`
-5. `S3EK_<SETTING>` variables
+5. `SEEEK_<SETTING>` variables
 6. flags: every setting has one, `access_key_id` is `--access-key-id`
 
-Tables merge key by key. `s3ek --config-dump` prints the effective values and
-where each came from, `s3ek --config-default` the default file.
+Tables merge key by key. `seeek --config-dump` prints the effective values and
+where each came from, `seeek --config-default` the default file.
 
 ```toml
 download_dir = "~/Downloads"

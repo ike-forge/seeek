@@ -2734,37 +2734,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
-name = "s3ek"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "aws-config",
- "aws-credential-types",
- "aws-runtime",
- "aws-sdk-s3",
- "aws-smithy-http-client",
- "aws-smithy-runtime-api",
- "aws-smithy-types",
- "aws-types",
- "clap",
- "crossterm",
- "csv",
- "flate2",
- "futures",
- "html2text",
- "pulldown-cmark",
- "ratatui",
- "serde_json",
- "syntect",
- "tempfile",
- "tokio",
- "toml",
- "toml_edit",
- "unicode-segmentation",
- "unicode-width",
-]
-
-[[package]]
 name = "same-file"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2823,6 +2792,37 @@ checksum = "6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3"
 dependencies = [
  "core-foundation-sys",
  "libc",
+]
+
+[[package]]
+name = "seeek"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aws-config",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-sdk-s3",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-types",
+ "clap",
+ "crossterm",
+ "csv",
+ "flate2",
+ "futures",
+ "html2text",
+ "pulldown-cmark",
+ "ratatui",
+ "serde_json",
+ "syntect",
+ "tempfile",
+ "tokio",
+ "toml",
+ "toml_edit",
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]

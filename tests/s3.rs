@@ -6,14 +6,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use s3ek::app::{App, Boot, Effect, Msg, Overlay, Scan, start};
-use s3ek::config::{Config, Connection, Sources};
-use s3ek::keys::Key;
-use s3ek::location::Location;
-use s3ek::run::Runtime;
-use s3ek::s3::{Kind, Store, Target};
-use s3ek::stats::Stats;
-use s3ek::theme::Depth;
+use seeek::app::{App, Boot, Effect, Msg, Overlay, Scan, start};
+use seeek::config::{Config, Connection, Sources};
+use seeek::keys::Key;
+use seeek::location::Location;
+use seeek::run::Runtime;
+use seeek::s3::{Kind, Store, Target};
+use seeek::stats::Stats;
+use seeek::theme::Depth;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 fn config(extra: &[(&str, &str)]) -> Config {

@@ -7,14 +7,14 @@ use std::sync::Arc;
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use s3ek::app::{App, Boot, Effect, Focus, Mouse, Msg, Overlay, Scan, start};
-use s3ek::config::{Config, Sources};
-use s3ek::keys::{Action, Key, SPECS};
-use s3ek::location::Location;
-use s3ek::pager::Pos;
-use s3ek::preview;
-use s3ek::s3::{Entry, Failure, Head, Kind, Page, Plan};
-use s3ek::theme::Depth;
+use seeek::app::{App, Boot, Effect, Focus, Mouse, Msg, Overlay, Scan, start};
+use seeek::config::{Config, Sources};
+use seeek::keys::{Action, Key, SPECS};
+use seeek::location::Location;
+use seeek::pager::Pos;
+use seeek::preview;
+use seeek::s3::{Entry, Failure, Head, Kind, Page, Plan};
+use seeek::theme::Depth;
 
 fn entry(kind: Kind, key: &str, size: u64) -> Entry {
     Entry {
@@ -124,7 +124,7 @@ fn names(app: &App) -> Vec<&str> {
 
 fn frame(app: &App) -> String {
     let mut terminal = Terminal::new(TestBackend::new(app.size.0, app.size.1)).unwrap();
-    terminal.draw(|f| s3ek::ui::draw(app, f)).unwrap();
+    terminal.draw(|f| seeek::ui::draw(app, f)).unwrap();
     let buffer = terminal.backend().buffer().clone();
     (0..app.size.1)
         .map(|y| (0..app.size.0).map(|x| buffer[(x, y)].symbol().to_owned()).collect::<String>() + "\n")
@@ -244,7 +244,7 @@ fn a_prefix_downloads_into_a_directory_of_its_name() {
 fn planned(a: &mut App, conflicts: usize) -> Vec<Effect> {
     let fx = keys(a, "jw\n");
     let Effect::Plan { job, .. } = fx[0] else { panic!() };
-    let items = vec![s3ek::s3::Item { bucket: "b".into(), key: "a.md".into(), size: 30, path: "/x".into() }];
+    let items = vec![seeek::s3::Item { bucket: "b".into(), key: "a.md".into(), size: 30, path: "/x".into() }];
     let plan = Plan { items, conflicts, bytes: 30, ..Plan::default() };
     a.update(Msg::Planned { job, result: Ok(plan) })
 }
@@ -278,7 +278,7 @@ fn a_conflict_does_not_steal_a_prompt() {
     let fx = keys(&mut a, "jw\n");
     let Effect::Plan { job, .. } = fx[0] else { panic!() };
     keys(&mut a, "/b");
-    let item = s3ek::s3::Item { bucket: "b".into(), key: "a".into(), size: 1, path: "/x".into() };
+    let item = seeek::s3::Item { bucket: "b".into(), key: "a".into(), size: 1, path: "/x".into() };
     a.update(Msg::Planned { job, result: Ok(Plan { items: vec![item], conflicts: 1, ..Plan::default() }) });
     assert!(a.overlay.is_none() && a.filtering && a.jobs.is_empty());
 }
@@ -733,7 +733,7 @@ fn the_connection_dialog_has_a_button_that_connects() {
 fn a_dialog_sits_on_the_themes_background() {
     let (a, _) = asked("", None);
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
-    terminal.draw(|f| s3ek::ui::draw(&a, f)).unwrap();
+    terminal.draw(|f| seeek::ui::draw(&a, f)).unwrap();
     let buffer = terminal.backend().buffer();
     let area = a.dialog_area(a.overlay.as_ref().unwrap());
     assert_eq!(buffer[(area.x, area.y)].bg, buffer[(0, 0)].bg);
