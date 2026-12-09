@@ -45,5 +45,5 @@ on that commit, bumps `version` in `Cargo.toml`, tags `v<version>` and
 dispatches `release.yml`, which builds with cargo-dist and pushes `seeek.rb`
 to `ike-forge/homebrew-tap` using the `HOMEBREW_TAP_TOKEN` secret.
 
-`release.yml` is generated: change `dist-workspace.toml`, then run
-`dist generate`.
+`release.yml` is generated, plus a hand-edited retry of the tap push; see
+`allow-dirty` in `dist-workspace.toml` before regenerating.
