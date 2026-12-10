@@ -35,7 +35,7 @@ fn command() -> Command {
             Arg::new("config-default")
                 .long("config-default")
                 .action(ArgAction::SetTrue)
-                .help("print the default config file"),
+                .help("print a config template with every setting commented out"),
         );
     for s in SETTINGS {
         let mut arg = Arg::new(s.key).long(s.flag()).help(s.help).action(ArgAction::Set);

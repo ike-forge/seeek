@@ -51,8 +51,9 @@ seeek --config=./minio.toml
 
 ## Configuration
 
-`$XDG_CONFIG_HOME/seeek/config.toml`, written on first run with every setting
-commented out. Lowest to highest:
+Defaults are built in. `$XDG_CONFIG_HOME/seeek/config.toml` is optional and
+holds only overrides; it is never created unless a theme is saved from the
+picker. Lowest to highest:
 
 1. defaults
 2. the user file, or the one given by `--config` or `SEEEK_CONFIG`
@@ -63,7 +64,8 @@ commented out. Lowest to highest:
 6. flags: every setting has one, `access_key_id` is `--access-key-id`
 
 Tables merge key by key. `seeek --config-dump` prints the effective values and
-where each came from, `seeek --config-default` the default file.
+where each came from, `seeek --config-default` a template with every setting
+commented out.
 
 ```toml
 download_dir = "~/Downloads"

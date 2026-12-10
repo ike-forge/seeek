@@ -85,7 +85,6 @@ impl Config {
             files.push((Layer::User, path.clone(), parse(&text, path, Layer::User, &mut notes)));
         } else {
             if let Some(path) = &sources.user {
-                write_default(path, &mut notes);
                 read(path, Layer::User, &mut files, &mut notes);
             }
             if let Some(dir) = sources.cwd.as_deref().and_then(|d| local_dir(d, sources.home.as_deref())) {
@@ -526,21 +525,6 @@ pub fn example() -> String {
     out
 }
 
-fn write_default(path: &Path, notes: &mut Vec<String>) {
-    if path.exists() {
-        return;
-    }
-    let write = || -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(path, example())
-    };
-    if let Err(e) = write() {
-        notes.push(format!("cannot write {}: {e}", path.display()));
-    }
-}
-
 /// Splices one key; the rest of the file keeps its bytes.
 pub fn save_theme(path: &Path, name: &str) -> Result<()> {
     let text = match std::fs::read_to_string(path) {
@@ -554,6 +538,9 @@ pub fn save_theme(path: &Path, name: &str) -> Result<()> {
         // Before every table, so it stays a top-level key.
         None => format!("theme = {}\n{text}", quote(name)),
     };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     std::fs::write(path, edited)?;
     Ok(())
 }
@@ -664,6 +651,16 @@ mod tests {
             let c = load(&line.unwrap()[2..], &[], &[]);
             assert!(c.diagnostics.is_empty(), "{}: {:?}", s.key, c.diagnostics);
         }
+    }
+
+    #[test]
+    fn loading_writes_nothing_and_saving_a_theme_creates_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seeek/config.toml");
+        Config::load(&Sources { user: Some(path.clone()), ..Sources::default() }).unwrap();
+        assert!(!dir.path().join("seeek").exists());
+        save_theme(&path, "z").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theme = \"z\"\n");
     }
 
     #[test]
