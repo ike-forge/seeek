@@ -1,5 +1,5 @@
-//! Layered configuration: defaults, user file, project files, connection,
-//! environment, flags. A bad entry is dropped with a diagnostic, never fatal.
+//! Layered configuration: defaults, user file, project files, `--config`,
+//! connection, environment, flags. A bad entry is dropped with a diagnostic, never fatal.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,7 @@ pub enum Layer {
     User,
     Local,
     LocalOverride,
+    Explicit,
     Connection,
     Env,
     Flag,
@@ -26,6 +27,7 @@ impl Layer {
             Self::User => "user config",
             Self::Local => ".seeek.toml",
             Self::LocalOverride => ".seeek.local.toml",
+            Self::Explicit => "--config",
             Self::Connection => "connection",
             Self::Env => "environment",
             Self::Flag => "flag",
@@ -79,18 +81,17 @@ impl Config {
         let mut notes = Vec::new();
         let mut files: Vec<(Layer, PathBuf, File)> = Vec::new();
 
+        if let Some(path) = &sources.user {
+            read(path, Layer::User, &mut files, &mut notes);
+        }
+        if let Some(dir) = sources.cwd.as_deref().and_then(|d| local_dir(d, sources.home.as_deref())) {
+            read(&dir.join(".seeek.toml"), Layer::Local, &mut files, &mut notes);
+            read(&dir.join(".seeek.local.toml"), Layer::LocalOverride, &mut files, &mut notes);
+        }
         if let Some(path) = &sources.explicit {
             let text = std::fs::read_to_string(path)
                 .with_context(|| format!("cannot read config {}", path.display()))?;
-            files.push((Layer::User, path.clone(), parse(&text, path, Layer::User, &mut notes)));
-        } else {
-            if let Some(path) = &sources.user {
-                read(path, Layer::User, &mut files, &mut notes);
-            }
-            if let Some(dir) = sources.cwd.as_deref().and_then(|d| local_dir(d, sources.home.as_deref())) {
-                read(&dir.join(".seeek.toml"), Layer::Local, &mut files, &mut notes);
-                read(&dir.join(".seeek.local.toml"), Layer::LocalOverride, &mut files, &mut notes);
-            }
+            files.push((Layer::Explicit, path.clone(), parse(&text, path, Layer::Explicit, &mut notes)));
         }
 
         let mut values: BTreeMap<_, _> =
@@ -635,11 +636,36 @@ mod tests {
     }
 
     #[test]
+    fn the_explicit_file_layers_over_user_and_project_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let [user, explicit] = ["user.toml", "explicit.toml"].map(|f| dir.path().join(f));
+        std::fs::write(&user, "region='u'\nbucket='u'\nprefix='u'\n[connections.x]\nregion='u'").unwrap();
+        std::fs::write(dir.path().join(".seeek.toml"), "bucket='p'\nprefix='p'").unwrap();
+        std::fs::write(&explicit, "prefix='e'\n[connections.y]\nregion='e'").unwrap();
+        let c = Config::load(&Sources {
+            explicit: Some(explicit),
+            user: Some(user),
+            cwd: Some(dir.path().to_owned()),
+            ..Sources::default()
+        })
+        .unwrap();
+        assert_eq!([c.get("region"), c.get("bucket"), c.get("prefix")], ["u", "p", "e"]);
+        assert_eq!([c.layer("region"), c.layer("prefix")], [Layer::User, Layer::Explicit]);
+        assert_eq!(c.connections.keys().collect::<Vec<_>>(), ["x", "y"]);
+    }
+
+    #[test]
+    fn a_missing_explicit_file_is_fatal() {
+        let sources = Sources { explicit: Some("/nonexistent/seeek.toml".into()), ..Sources::default() };
+        assert!(Config::load(&sources).is_err());
+    }
+
+    #[test]
     fn the_dump_redacts_secrets() {
         let file = "secret_access_key='hush'\n[connections.x]\nsession_token='hush'";
         let dump = load(file, &[], &[]).dump();
         assert!(!dump.contains("hush"));
-        assert!(dump.contains("# user config"));
+        assert!(dump.contains("# --config"));
     }
 
     #[test]

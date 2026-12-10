@@ -23,7 +23,7 @@ fn command() -> Command {
                 .long("config")
                 .value_name("PATH")
                 .value_parser(clap::value_parser!(PathBuf))
-                .help("read only this config file [env: SEEEK_CONFIG]"),
+                .help("layer this config file over the others [env: SEEEK_CONFIG]"),
         )
         .arg(
             Arg::new("config-dump")

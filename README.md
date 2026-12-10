@@ -56,12 +56,13 @@ holds only overrides; it is never created unless a theme is saved from the
 picker. Lowest to highest:
 
 1. defaults
-2. the user file, or the one given by `--config` or `SEEEK_CONFIG`
+2. the user file
 3. `.seeek.toml`, then `.seeek.local.toml` (keep it out of git), in the nearest
-   directory up to the repository root; skipped with `--config`
-4. the selected `[connections.<name>]`
-5. `SEEEK_<SETTING>` variables
-6. flags: every setting has one, `access_key_id` is `--access-key-id`
+   directory up to the repository root
+4. the file given by `--config` or `SEEEK_CONFIG`; it must exist
+5. the selected `[connections.<name>]`
+6. `SEEEK_<SETTING>` variables
+7. flags: every setting has one, `access_key_id` is `--access-key-id`
 
 Tables merge key by key. `seeek --config-dump` prints the effective values and
 where each came from, `seeek --config-default` a template with every setting
