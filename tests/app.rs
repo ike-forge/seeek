@@ -13,7 +13,7 @@ use seeek::keys::{Action, Key, SPECS};
 use seeek::location::Location;
 use seeek::pager::Pos;
 use seeek::preview;
-use seeek::s3::{Entry, Failure, Head, Kind, Page, Plan};
+use seeek::s3::{Entry, Failure, Head, Kind, Page, Plan, Removal};
 use seeek::theme::Depth;
 
 fn entry(kind: Kind, key: &str, size: u64) -> Entry {
@@ -782,4 +782,55 @@ fn stepping_left_slides_back_and_zero_is_instant() {
     let mut a = sized(&[("transition", "0")], (120, 30), Depth::True);
     keys(&mut a, "lh");
     assert!(!a.sliding());
+}
+
+#[test]
+fn delete_on_a_read_only_connection_explains_and_does_nothing() {
+    let mut a = app();
+    assert!(frame(&a).lines().next().unwrap().ends_with("read-only "));
+    let fx = keys(&mut a, "jd");
+    assert!(fx.is_empty() && matches!(a.overlay, Some(Overlay::ReadOnly)));
+    assert!(frame(&a).contains("nothing was deleted"));
+    keys(&mut a, "\n");
+    assert!(a.overlay.is_none());
+    keys(&mut a, "?/delete\n");
+    assert!(matches!(a.overlay, Some(Overlay::ReadOnly)));
+}
+
+#[test]
+fn delete_asks_with_the_count_and_the_default_is_no() {
+    let mut a = sized(&[("access", "read-write")], (120, 30), Depth::True);
+    assert!(frame(&a).lines().next().unwrap().ends_with("read-write "));
+    let removal = Removal { bucket: "b".into(), keys: vec!["a.md".into()], bytes: 30 };
+    let fx = keys(&mut a, "jd");
+    let [Effect::Survey { job, ref targets, .. }] = fx[..] else { panic!("{fx:?}") };
+    assert_eq!(targets[0].key, "a.md");
+    assert!(keys(&mut a, "y").is_empty(), "nothing to confirm while counting");
+    a.update(Msg::Surveyed { job, result: Ok(removal.clone()) });
+    assert!(frame(&a).contains("y deletes 1 object (30B) for good"), "{}", frame(&a));
+    let fx = keys(&mut a, "\n");
+    assert!(matches!(fx[..], [Effect::Forget { .. }]) && a.overlay.is_none());
+
+    let fx = keys(&mut a, "d");
+    let Effect::Survey { job, .. } = fx[0] else { panic!() };
+    a.update(Msg::Surveyed { job, result: Ok(removal.clone()) });
+    let fx = keys(&mut a, "y");
+    assert!(matches!(&fx[..], [Effect::Delete { removal: r, .. }] if *r == removal), "{fx:?}");
+    assert!(a.log.last().unwrap().1.contains("aws s3 rm s3://b/a.md"));
+    assert!(frame(&a).contains("deleting 0/1 objects"));
+    a.update(Msg::Removed { job, deleted: 1, errors: vec![] });
+    let fx = a.update(Msg::RemoveDone { job, result: Ok(()) });
+    assert_eq!(a.toast.as_ref().unwrap().text, "deleted 1 object");
+    assert!(a.deleting.is_none());
+    assert!(fx.iter().any(|e| matches!(e, Effect::List { at, .. } if *at == a.at)), "{fx:?}");
+}
+
+#[test]
+fn an_empty_survey_closes_the_question() {
+    let mut a = sized(&[("access", "read-write")], (120, 30), Depth::True);
+    let fx = keys(&mut a, "d");
+    let Effect::Survey { job, .. } = fx[0] else { panic!() };
+    a.update(Msg::Surveyed { job, result: Ok(Removal::default()) });
+    assert!(a.overlay.is_none());
+    assert_eq!(a.toast.as_ref().unwrap().text, "nothing to delete");
 }

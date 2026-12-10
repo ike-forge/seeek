@@ -18,7 +18,13 @@ every result comes back as a `Msg`. `ui.rs` draws and decides nothing;
 
 ## Decisions
 
-- **Read-only.** No code path writes to S3.
+- **Read-only by default.** The one write is `Store::delete`, which refuses
+  unless the connection has `access = "read-write"`. `access` is per
+  connection and user-only: a picked connection does not inherit it, and a
+  project file cannot grant it.
+- **A deletion is listed before it is confirmed.** `d` opens the dialog at
+  once and `Effect::Survey` fills in the keys below prefixes; `y` sends
+  exactly those keys, in DeleteObjects batches of 1000.
 - **Stale results are dropped by number.** Connections carry an epoch,
   listings and previews a request id.
 - **Slides count frames, not time**: the runtime sends `Msg::Frame` every

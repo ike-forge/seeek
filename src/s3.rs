@@ -13,7 +13,7 @@ use aws_credential_types::Credentials as Keys;
 use aws_runtime::env_config::file::{EnvConfigFileKind as ProfileFileKind, EnvConfigFiles as ProfileFiles};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
-use aws_sdk_s3::types::{Object, RequestPayer};
+use aws_sdk_s3::types::{Delete, Object, ObjectIdentifier, RequestPayer};
 use aws_smithy_http_client::tls;
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_types::os_shim_internal::{Env, Fs};
@@ -125,6 +125,17 @@ pub struct Plan {
     pub rejected: Vec<String>,
     pub dest: PathBuf,
 }
+
+/// Every key a deletion removes, listed before it is confirmed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Removal {
+    pub bucket: String,
+    pub keys: Vec<String>,
+    pub bytes: u64,
+}
+
+/// DeleteObjects takes at most this many keys.
+const DELETE_BATCH: usize = 1000;
 
 pub struct Store {
     conn: Connection,
@@ -364,6 +375,85 @@ impl Store {
                 return Ok(());
             }
         }
+    }
+
+    /// The keys of objects, and of everything below prefixes. Buckets are refused.
+    pub async fn removal(&self, targets: &[Target]) -> Result<Removal, Failure> {
+        let mut removal = Removal::default();
+        for target in targets {
+            if target.kind == Kind::Bucket {
+                return Err(Failure::new("buckets are not deleted"));
+            }
+            if !removal.bucket.is_empty() && removal.bucket != target.bucket {
+                return Err(Failure::new("a deletion stays within one bucket"));
+            }
+            removal.bucket.clone_from(&target.bucket);
+            if target.kind == Kind::Object {
+                removal.keys.push(target.key.clone());
+                removal.bytes += target.size;
+                continue;
+            }
+            let Removal { keys, bytes, .. } = &mut removal;
+            self.walk(&target.bucket, &target.key, |page| {
+                for o in page {
+                    keys.push(o.key().unwrap_or_default().to_owned());
+                    *bytes += unsigned(o.size());
+                }
+            })
+            .await?;
+        }
+        removal.keys.sort();
+        removal.keys.dedup();
+        Ok(removal)
+    }
+
+    /// Reports after each batch: keys deleted, and a message per key refused.
+    pub async fn delete(
+        &self,
+        removal: &Removal,
+        mut progress: impl FnMut(usize, Vec<String>),
+    ) -> Result<(), Failure> {
+        if !self.conn.writable {
+            return Err(Failure::new("the connection is read-only"));
+        }
+        let bucket = &removal.bucket;
+        for batch in removal.keys.chunks(DELETE_BATCH) {
+            let ids = batch
+                .iter()
+                .map(|k| ObjectIdentifier::builder().key(k).build().map_err(|e| Failure::new(e.to_string())))
+                .collect::<Result<Vec<_>, _>>()?;
+            let delete = Delete::builder()
+                .set_objects(Some(ids))
+                .quiet(true)
+                .build()
+                .map_err(|e| Failure::new(e.to_string()))?;
+            let out = loop {
+                let sent = self
+                    .client(bucket)
+                    .await?
+                    .delete_objects()
+                    .bucket(bucket)
+                    .delete(delete.clone())
+                    .set_request_payer(self.payer())
+                    .send()
+                    .await;
+                match sent {
+                    Ok(out) => break out,
+                    Err(e) if self.redirected(bucket, &e) => {}
+                    Err(e) => return Err(describe(&e)),
+                }
+            };
+            let errors: Vec<String> = out
+                .errors()
+                .iter()
+                .map(|e| {
+                    let what = e.code().or(e.message()).unwrap_or("refused");
+                    text::clean(&format!("{}: {what}", e.key().unwrap_or_default()))
+                })
+                .collect();
+            progress(batch.len().saturating_sub(errors.len()), errors);
+        }
+        Ok(())
     }
 
     /// A lone object is written to `input` itself unless that names a directory;

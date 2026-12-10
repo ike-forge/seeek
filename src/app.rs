@@ -13,7 +13,7 @@ use crate::layout;
 use crate::location::Location;
 use crate::pager::{self, Pager, Select, Word};
 use crate::preview::{Doc, Tab};
-use crate::s3::{Entry, Failure, Head, Kind, Page, Plan, Target};
+use crate::s3::{Entry, Failure, Head, Kind, Page, Plan, Removal, Target};
 use crate::stats::Stats;
 use crate::text::{self, Input, shell};
 use crate::theme::{Depth, Ground, Theme, hex};
@@ -116,6 +116,16 @@ pub struct Job {
     pub phase: Phase,
 }
 
+/// A confirmed deletion; one runs at a time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deleting {
+    pub id: u64,
+    pub bucket: String,
+    pub done: usize,
+    pub total: usize,
+    pub failed: usize,
+}
+
 #[derive(Debug, Clone)]
 pub enum Scan {
     Running,
@@ -211,6 +221,10 @@ pub enum Overlay {
     Goto(Input),
     Download { input: Input, targets: Vec<Target>, error: Option<String>, hints: Vec<String> },
     Conflict { job: u64, plan: Plan, cursor: usize },
+    // Opens on the key, so a `y` meant for something else cannot answer it;
+    // `removal` is `None` while the keys below prefixes are listed.
+    Delete { job: u64, targets: Vec<Target>, removal: Option<Removal> },
+    ReadOnly,
     Quit,
     Info(Box<Info>),
     Log { cursor: usize },
@@ -266,6 +280,9 @@ pub enum Msg {
     Progress { job: u64, bytes: u64 },
     FileDone { job: u64, outcome: Result<bool, Failure> },
     JobDone { job: u64 },
+    Surveyed { job: u64, result: Result<Removal, Failure> },
+    Removed { job: u64, deleted: usize, errors: Vec<String> },
+    RemoveDone { job: u64, result: Result<(), Failure> },
     Measured { id: u64, stats: Box<Stats>, scan: Scan },
     Profiles { epoch: u64, names: Vec<String> },
     Completed { input: String, matches: Vec<String> },
@@ -316,6 +333,16 @@ pub enum Effect {
     },
     Forget {
         job: u64,
+    },
+    /// Lists what a deletion would remove; nothing is deleted.
+    Survey {
+        job: u64,
+        epoch: u64,
+        targets: Vec<Target>,
+    },
+    Delete {
+        job: u64,
+        removal: Removal,
     },
     Cancel,
     /// Replaces the running one; `stats` holds what is known without listing.
@@ -388,6 +415,7 @@ pub struct App {
     pub choosing: bool,
     wanted: Option<Location>,
     pub jobs: Vec<Job>,
+    pub deleting: Option<Deleting>,
     pub profiles: Vec<String>,
     pub toast: Option<Toast>,
     pub flash: Option<Flash>,
@@ -461,6 +489,7 @@ pub fn start(boot: Boot) -> (App, Vec<Effect>) {
         choosing,
         wanted,
         jobs: vec![],
+        deleting: None,
         profiles: vec![],
         toast: None,
         flash: None,
@@ -604,6 +633,8 @@ impl App {
     pub fn busy(&self) -> bool {
         self.toast.is_some()
             || !self.jobs.is_empty()
+            || self.deleting.is_some()
+            || matches!(&self.overlay, Some(Overlay::Delete { removal: None, .. }))
             || matches!(&self.overlay, Some(Overlay::Info(i)) if matches!(i.scan, Scan::Running))
             || self.listings.values().any(|l| l.loading)
             || self.preview.as_ref().is_some_and(|p| matches!(p.shown, Shown::Loading))
@@ -1000,6 +1031,11 @@ impl App {
     }
 
     fn perform(&mut self, action: Action, fx: &mut Vec<Effect>) {
+        // Before any other reason, so a read-only connection always says so.
+        if action == Action::Delete && !self.conn.writable {
+            self.overlay = Some(Overlay::ReadOnly);
+            return;
+        }
         if let Some(why) = self.unavailable(action) {
             self.say(Tone::Info, why);
             return;
@@ -1068,6 +1104,12 @@ impl App {
                 let targets = self.selection();
                 let input = Input::new(&self.default_path(&targets));
                 self.overlay = Some(Overlay::Download { input, targets, error: None, hints: vec![] });
+            }
+            Action::Delete => {
+                let targets = self.selection();
+                let job = self.id();
+                fx.push(Effect::Survey { job, epoch: self.epoch, targets: targets.clone() });
+                self.overlay = Some(Overlay::Delete { job, targets, removal: None });
             }
             Action::Info => self.info(self.selection(), fx),
             Action::InfoHere => {
@@ -1152,17 +1194,26 @@ impl App {
             Action::Diagnostics => self.overlay = Some(Overlay::Diagnostics { scroll: 0 }),
             Action::Cancel => {
                 fx.push(Effect::Cancel);
+                let downloads = !self.jobs.is_empty();
                 self.jobs.clear();
                 if matches!(self.overlay, Some(Overlay::Conflict { .. })) {
                     self.overlay = None;
                 }
-                self.say(Tone::Info, "downloads cancelled; finished files are kept");
+                let mut said = vec![];
+                if downloads {
+                    said.push("downloads cancelled; finished files are kept".to_owned());
+                }
+                if let Some(d) = self.deleting.take() {
+                    said.push(format!("deletion stopped after {} of {}", d.done, d.total));
+                    self.forget_bucket(&d.bucket, fx);
+                }
+                self.say(Tone::Info, said.join("; "));
             }
             Action::Palette => {
                 self.overlay = Some(Overlay::Palette(Picker::default()));
             }
             Action::Escape => self.escape(fx),
-            Action::Quit if self.jobs.is_empty() => self.quit = true,
+            Action::Quit if self.jobs.is_empty() && self.deleting.is_none() => self.quit = true,
             Action::Quit => self.overlay = Some(Overlay::Quit),
             Action::ForceQuit => self.quit = true,
         }
@@ -1306,10 +1357,16 @@ impl App {
         let objects = self.focus == Focus::Objects;
         match action {
             Action::Yank if !objects && self.pager.rows.is_empty() => Some("nothing to copy"),
-            Action::Info if !objects => Some("leave the preview first: press esc"),
+            Action::Info | Action::Delete if !objects => Some("leave the preview first: press esc"),
+            Action::Delete if self.deleting.is_some() => Some("a deletion is running"),
             Action::InfoHere if self.at.is_root() => Some("open a bucket first"),
-            Action::Download | Action::Yank | Action::Info if objects && self.selection().is_empty() => {
+            Action::Download | Action::Yank | Action::Info | Action::Delete
+                if objects && self.selection().is_empty() =>
+            {
                 Some("nothing selected")
+            }
+            Action::Delete if self.selection().iter().any(|t| t.kind == Kind::Bucket) => {
+                Some("buckets are not deleted")
             }
             Action::Mark if !objects => Some("leave the preview first: press esc"),
             Action::WordNext | Action::WordBack | Action::WordEnd | Action::LineStart | Action::LineEnd
@@ -1322,7 +1379,9 @@ impl App {
             Action::Next | Action::Prev if self.pager.matches.is_empty() => {
                 Some("no search matches: open a text object and press /")
             }
-            Action::Cancel if self.jobs.is_empty() => Some("no download is running"),
+            Action::Cancel if self.jobs.is_empty() && self.deleting.is_none() => {
+                Some("no download or deletion is running")
+            }
             _ => None,
         }
     }
@@ -1541,6 +1600,26 @@ impl App {
                         return;
                     }
                     None => {}
+                }
+            }
+            Overlay::Delete { job, targets, removal } => match key {
+                Key::Char('y') => {
+                    // Still counting: there is nothing to confirm yet.
+                    if let Some(removal) = removal.take() {
+                        self.remove(*job, targets, removal, fx);
+                        return;
+                    }
+                }
+                Key::Esc | Key::Enter | Key::Char('n' | 'q') => {
+                    fx.push(Effect::Forget { job: *job });
+                    self.say(Tone::Info, "nothing deleted");
+                    return;
+                }
+                _ => {}
+            },
+            Overlay::ReadOnly => {
+                if matches!(key, Key::Esc | Key::Enter | Key::Char('q')) {
+                    return;
                 }
             }
             Overlay::Quit => match key {
@@ -1799,7 +1878,9 @@ impl App {
             Overlay::Goto(_) => 1,
             Overlay::Download { .. } => 8,
             Overlay::Conflict { .. } => 7,
-            Overlay::Quit => 1,
+            Overlay::Delete { .. } => 4,
+            Overlay::ReadOnly => 4,
+            Overlay::Quit => 2,
         };
         self.areas().dialog(self.size.0, self.size.1, rows)
     }
@@ -1815,6 +1896,8 @@ impl App {
             Overlay::Goto(_) => &[(Key::Enter, "Go")],
             Overlay::Download { .. } => &[(Key::Enter, "Download"), (Key::Tab, "Complete path")],
             Overlay::Conflict { .. } => &[(Key::Enter, "Confirm")],
+            Overlay::Delete { .. } => &[(Key::Enter, "Keep"), (Key::Char('y'), "Delete")],
+            Overlay::ReadOnly => &[(Key::Enter, "Close")],
             Overlay::Quit => &[(Key::Enter, "Stay"), (Key::Char('y'), "Quit")],
             Overlay::Info(_) => &[(Key::Enter, "Close"), (Key::Char('y'), "Copy")],
             Overlay::Log { .. } => &[(Key::Char('y'), "Copy")],
@@ -1886,6 +1969,9 @@ impl App {
             actions.extend([Action::NextTab, Action::Wrap, Action::Zoom, Action::Download]);
         } else if self.entry().is_some() {
             actions.extend([Action::Download, Action::Yank]);
+            if self.conn.writable && !self.at.is_root() {
+                actions.push(Action::Delete);
+            }
             if self.entry().is_some_and(|e| e.kind != Kind::Object) || !self.marks.is_empty() {
                 actions.push(Action::Info);
             }
@@ -1895,7 +1981,7 @@ impl App {
                 actions.push(Action::NextTab);
             }
         }
-        if !self.jobs.is_empty() {
+        if !self.jobs.is_empty() || self.deleting.is_some() {
             actions.insert(0, Action::Cancel);
         }
         if self.focus == Focus::Objects {
@@ -2025,6 +2111,17 @@ impl App {
                 }
             }
             Msg::JobDone { job } => self.job_done(job),
+            Msg::Surveyed { job, result } => self.surveyed(job, result, &mut fx),
+            Msg::Removed { job, deleted, errors } => {
+                if let Some(d) = self.deleting.as_mut().filter(|d| d.id == job) {
+                    d.done += deleted + errors.len();
+                    d.failed += errors.len();
+                    for error in errors {
+                        self.record(Tone::Error, format!("not deleted: {error}"));
+                    }
+                }
+            }
+            Msg::RemoveDone { job, result } => self.removed(job, result, &mut fx),
             Msg::Measured { id, stats, scan } => self.measured(id, *stats, scan),
             Msg::Profiles { epoch, names } if epoch == self.epoch => self.profiles = names,
             Msg::Completed { input: asked, matches } => self.completed(&asked, matches),
@@ -2062,6 +2159,77 @@ impl App {
             self.say(Tone::Error, text);
         } else {
             self.say(Tone::Success, text);
+        }
+    }
+
+    fn surveyed(&mut self, job: u64, result: Result<Removal, Failure>, fx: &mut Vec<Effect>) {
+        let Some(Overlay::Delete { job: open, removal, .. }) = &mut self.overlay else {
+            fx.push(Effect::Forget { job });
+            return;
+        };
+        if *open != job {
+            fx.push(Effect::Forget { job });
+            return;
+        }
+        match result {
+            Ok(found) if !found.keys.is_empty() => *removal = Some(found),
+            Ok(_) => {
+                self.overlay = None;
+                fx.push(Effect::Forget { job });
+                self.say(Tone::Info, "nothing to delete");
+            }
+            Err(e) => {
+                self.overlay = None;
+                fx.push(Effect::Forget { job });
+                self.say(Tone::Error, format!("cannot list what to delete: {}", e.message));
+            }
+        }
+    }
+
+    fn remove(&mut self, job: u64, targets: &[Target], removal: Removal, fx: &mut Vec<Effect>) {
+        for t in targets {
+            let recursive = if t.kind == Kind::Object { "" } else { " --recursive" };
+            let command = format!("s3 rm {}{recursive}", shell(&t.uri()));
+            self.aws(command);
+        }
+        self.deleting = Some(Deleting {
+            id: job,
+            bucket: removal.bucket.clone(),
+            done: 0,
+            total: removal.keys.len(),
+            failed: 0,
+        });
+        self.marks.clear();
+        self.anchor = None;
+        fx.push(Effect::Delete { job, removal });
+    }
+
+    fn removed(&mut self, job: u64, result: Result<(), Failure>, fx: &mut Vec<Effect>) {
+        let Some(d) = self.deleting.take_if(|d| d.id == job) else { return };
+        let deleted = d.done - d.failed;
+        let mut text = format!("deleted {deleted} object{}", if deleted == 1 { "" } else { "s" });
+        if d.failed > 0 {
+            text += &format!(", {} refused", d.failed);
+        }
+        match result {
+            Err(e) => self.say(Tone::Error, format!("{text}; then: {}", e.message)),
+            Ok(()) if d.failed > 0 => self.say(Tone::Error, text + "; L: command log"),
+            Ok(()) => self.say(Tone::Success, text),
+        }
+        self.forget_bucket(&d.bucket, fx);
+    }
+
+    /// Listings and previews of a bucket something was deleted from are stale.
+    fn forget_bucket(&mut self, bucket: &str, fx: &mut Vec<Effect>) {
+        self.save_view();
+        self.listings.retain(|l, _| l.bucket != bucket);
+        self.cache.retain(|p| p.id.0 != bucket);
+        if self.at.bucket == bucket {
+            // Finishing in the background must not end the filter being typed.
+            let filtering = self.filtering;
+            self.preview = None;
+            self.enter(self.at.clone(), fx);
+            self.filtering = filtering;
         }
     }
 

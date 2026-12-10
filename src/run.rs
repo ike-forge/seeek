@@ -144,6 +144,30 @@ impl Runtime {
                 self.track(task.abort_handle());
             }
             Effect::Forget { job } => drop(self.job_stores.remove(&job)),
+            Effect::Survey { job, epoch, targets } => {
+                let Some(store) = self.stores.get(&epoch).cloned() else {
+                    return;
+                };
+                self.job_stores.insert(job, store.clone());
+                tokio::spawn(async move {
+                    let result = store.removal(&targets).await;
+                    let _ = tx.send(Msg::Surveyed { job, result });
+                });
+            }
+            Effect::Delete { job, removal } => {
+                let Some(store) = self.job_stores.remove(&job) else {
+                    return;
+                };
+                let task = tokio::spawn(async move {
+                    let result = store
+                        .delete(&removal, |deleted, errors| {
+                            let _ = tx.send(Msg::Removed { job, deleted, errors });
+                        })
+                        .await;
+                    let _ = tx.send(Msg::RemoveDone { job, result });
+                });
+                self.track(task.abort_handle());
+            }
             Effect::Cancel => {
                 self.jobs.drain(..).for_each(|j| j.abort());
                 self.job_stores.clear();

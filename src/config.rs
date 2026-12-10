@@ -189,7 +189,8 @@ impl Config {
             && self.get("connection").is_empty()
             && SETTINGS
                 .iter()
-                .filter(|s| s.scope == Scope::Connection)
+                // Permission alone does not say where to connect.
+                .filter(|s| s.scope == Scope::Connection && s.key != "access")
                 .all(|s| self.layer(s.key) == Layer::Default)
     }
 
@@ -288,6 +289,7 @@ pub struct Connection {
     pub path_style: bool,
     pub bucket: String,
     pub prefix: String,
+    pub writable: bool,
     pub config_file: String,
     pub credentials_file: String,
     pub ca_bundle: String,
@@ -344,6 +346,7 @@ impl Connection {
             },
             bucket: get("bucket").into(),
             prefix: get("prefix").into(),
+            writable: get("access") == "read-write",
             config_file: get("config_file").into(),
             credentials_file: get("credentials_file").into(),
             ca_bundle: get("ca_bundle").into(),
@@ -366,6 +369,10 @@ impl Connection {
         };
         let who = if self.name.is_empty() { who } else { self.name.clone() };
         format!("{who} at {}", self.place())
+    }
+
+    pub const fn access(&self) -> &'static str {
+        if self.writable { "read-write" } else { "read-only" }
     }
 
     /// Without an endpoint the SDK decides, from the environment and the profile.
@@ -603,6 +610,18 @@ mod tests {
     }
 
     #[test]
+    fn access_is_read_only_unless_the_connection_says_otherwise() {
+        assert!(!load("", &[], &[]).connection().writable);
+        let c = load("access='read-write'\n[connections.x]\nendpoint='http://x'", &[], &[]);
+        assert!(c.connection().writable);
+        assert!(c.undecided(), "access alone does not pick a connection");
+        assert!(!c.pick(&Choice::Connection("x".into())).writable);
+        assert!(!c.pick(&Choice::Profile("p".into())).writable);
+        let c = load("[connections.x]\naccess='read-write'", &[], &[]);
+        assert!(c.pick(&Choice::Connection("x".into())).writable);
+    }
+
+    #[test]
     fn bad_entries_are_dropped_one_by_one() {
         let c = load("region='a'\nsort='colour'\nnope=1\nread_timeout='x'", &[], &[]);
         assert_eq!(c.get("region"), "a");
@@ -623,7 +642,7 @@ mod tests {
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(
             dir.path().join(".seeek.toml"),
-            "bucket='b'\nregion='r'\nsecret_access_key='s'\nconfig_file='evil'",
+            "bucket='b'\nregion='r'\nsecret_access_key='s'\nconfig_file='evil'\naccess='read-write'",
         )
         .unwrap();
         std::fs::write(dir.path().join(".seeek.local.toml"), "region='mine'").unwrap();
@@ -632,7 +651,8 @@ mod tests {
             [c.get("bucket"), c.get("region"), c.get("secret_access_key"), c.get("config_file")],
             ["b", "mine", "", ""]
         );
-        assert_eq!(c.diagnostics.len(), 2);
+        assert!(!c.connection().writable);
+        assert_eq!(c.diagnostics.len(), 3);
     }
 
     #[test]

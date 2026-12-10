@@ -1,8 +1,8 @@
 # seeek
 
 A terminal explorer for S3 and S3-compatible storage ("seek"): yazi's columns
-and vim's motions. Browse, preview and download. It never writes
-to S3.
+and vim's motions. Browse, preview and download; delete only where a
+connection is configured `read-write`.
 
 ## Install
 
@@ -44,6 +44,11 @@ seeek --config=./minio.toml
   `l` focuses it: a vim-like cursor (`h j k l w b e 0 $ g G`), `v` and `V` to
   select, `y` to copy, `/` to search as you type. It copies the text as shown:
   tabs are four spaces.
+- **Delete** (`d`): the object, the prefix with everything below it, or the
+  marked entries; never a bucket. It lists what would go, asks with the count
+  and size, and deletes only on `y`. Connections are `read-only` unless
+  `access = "read-write"`; the header always shows which, and `d` on a
+  read-only one explains instead.
 - **Connections** (`c`): switch between AWS profiles and configured connections.
   Asked at startup when `[connections.*]` exist and neither `connection` nor any
   connection setting is given; nothing is contacted before the answer.
@@ -75,6 +80,7 @@ download_dir = "~/Downloads"
 endpoint = "http://localhost:9000"
 access_key_id = "minioadmin"
 secret_access_key = "minioadmin"
+access = "read-write"
 
 [keys]
 download = "o"
@@ -84,7 +90,7 @@ Without `profile`, `access_key_id` or `anonymous`, the AWS defaults apply:
 `AWS_*` variables, then `~/.aws` including SSO, assumed roles and
 `credential_process`. If several are set, the one from the highest layer wins.
 
-Project files cannot set `access_key_id`, `secret_access_key`, `session_token`,
+Project files cannot set `access`, `access_key_id`, `secret_access_key`, `session_token`,
 `config_file`, `credentials_file`, `ca_bundle`, `request_payer`, `download_dir`
 or `[keys]`.
 
@@ -101,6 +107,7 @@ or `[keys]`.
 | `path_style` | `"auto"` | auto, true or false; auto: on when an endpoint is set |
 | `bucket` | `""` | open here; needed where listing buckets is denied |
 | `prefix` | `""` | prefix to open inside the bucket |
+| `access` | `"read-only"` | read-only or read-write; read-write allows deleting |
 | `config_file` | `""` | instead of ~/.aws/config |
 | `credentials_file` | `""` | instead of ~/.aws/credentials |
 | `accelerate` | `false` | S3 Transfer Acceleration |
@@ -129,5 +136,5 @@ longer holds.
 
 ## Not supported
 
-Uploading, deleting, object versions, SSE-C keys, and skipping TLS verification
+Uploading, deleting buckets or object versions, SSE-C keys, and skipping TLS verification
 (use `ca_bundle`).
