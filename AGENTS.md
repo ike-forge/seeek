@@ -9,7 +9,7 @@ Read first; fetch the shared guidelines, do not rely on a copy:
 
 ## Non-negotiables
 
-- **Never write to S3.**
+- **Never write to S3 outside the fixture.**
 - **Never run or test against anything but the fixture.** Picking a profile
   with `c` drops `--endpoint` and reaches real AWS; when driving the app, set
   `AWS_ENDPOINT_URL=http://127.0.0.1:5055` and a throwaway `HOME`.

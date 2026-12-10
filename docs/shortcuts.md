@@ -10,6 +10,7 @@ twice.
 | `w`, `ctrl-e` | download | vim's write; `ctrl-e` is LazyDB's export |
 | `Space`, `v` `V` | mark, visual range; in the preview, select characters, lines | yazi, vim |
 | `w` `b` `e` `0` `$` | in the preview: by word, to the line's ends | vim |
+| `d` | delete the entry or marks; asks `y`/`n`, defaulting to no; on a read-only connection, says so instead | vim, LazyGit |
 | `i` `I` | statistics of the entry or marks / of the open location | free (IntelliJ's `ctrl-i` arrives as `Tab`); shifted is the stronger variant |
 | `y` | yank the `s3://` URI; in the log, the line; in the preview, the selection, else the line. Spends marks and range, flashes what it took; a zoomed preview hides the rows, so a URI yank toasts there | vim |
 | `/` | filter the list (fuzzy: `scor nvi` keeps `scoring-nvidia-…`), search the pickers, and the preview incrementally | vim |
@@ -24,7 +25,7 @@ twice.
 | `ctrl-g` | go to a URI | free chord |
 | `ctrl-o` | back | vim |
 | `ctrl-t` | themes | shared vocabulary |
-| `ctrl-x` | cancel downloads | free chord; `Esc` would stop them by accident |
+| `ctrl-x` | cancel downloads and deletions | free chord; `Esc` would stop them by accident |
 | `L` `D` | command log, diagnostics | shifted: rare |
 | `?`, `ctrl-p` | palette | shared vocabulary |
 | `Esc` `q` `ctrl-c` | leave, quit, quit now | shared vocabulary |
@@ -41,16 +42,19 @@ twice.
 - `[` `]` `J` `K` act on the preview from the list, as in yazi: it always shows
   the list's cursor row.
 - `c` is connections, not create: seeek creates nothing.
+- `y` confirms a deletion, as in the quit prompt; the dialog opens on `d`
+  itself, so a `y` meant as yank never meets it.
 
 ## Deliberately unbound
 
-- `d`, `a`, `e`, `R`, `u`: seeek never writes to S3.
+- `a`, `e`, `R`: seeek writes nothing to S3 but deletions.
+- `u`: a deletion cannot be undone.
 - `:`: there are no commands.
 - `x`: the palette already lists every action.
 - `ctrl-a`, `ctrl-b`, `ctrl-s`, `ctrl-q`, `ctrl-z`: the terminal's.
 
 ## Budget
 
-- Letters free: `a d f m o p t u x`; `b e` only outside the preview
+- Letters free: `a f m o p t u x`; `b e` only outside the preview
 - Shifted free: `A B C E F H M O P Q R T U W X Y Z`
 - Chords free: `f k l n r v y`; `ctrl-u` and `ctrl-w` edit inside text input

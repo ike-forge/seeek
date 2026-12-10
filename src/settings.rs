@@ -103,6 +103,14 @@ pub const SETTINGS: &[Setting] = &[
     ),
     set("bucket", Text, "", Connection, "open here; needed where listing buckets is denied"),
     set("prefix", Text, "", Connection, "prefix to open inside the bucket"),
+    set(
+        "access",
+        Choice(&["read-only", "read-write"]),
+        "read-only",
+        Connection,
+        "read-only or read-write; read-write allows deleting",
+    )
+    .user_only(),
     set("config_file", Text, "", Connection, "instead of ~/.aws/config").user_only(),
     set("credentials_file", Text, "", Connection, "instead of ~/.aws/credentials").user_only(),
     set("accelerate", Bool, "false", Connection, "S3 Transfer Acceleration"),

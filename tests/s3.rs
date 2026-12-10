@@ -11,7 +11,7 @@ use seeek::config::{Config, Connection, Sources};
 use seeek::keys::Key;
 use seeek::location::Location;
 use seeek::run::Runtime;
-use seeek::s3::{Kind, Store, Target};
+use seeek::s3::{Kind, Removal, Store, Target};
 use seeek::stats::Stats;
 use seeek::theme::Depth;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -170,9 +170,13 @@ struct Session {
 
 impl Session {
     fn new(at: &str, cwd: &std::path::Path) -> Self {
+        Self::with(&[], at, cwd)
+    }
+
+    fn with(extra: &[(&str, &str)], at: &str, cwd: &std::path::Path) -> Self {
         let (tx, rx) = unbounded_channel();
         let (app, fx) = start(Boot {
-            config: config(&[]),
+            config: config(extra),
             location: Some(Location::parse(at)),
             depth: Depth::True,
             size: (120, 30),
@@ -243,4 +247,50 @@ async fn a_long_listing_loads_every_page() {
     s.until(|a| a.visible.len() == 2500).await;
     s.keys("G");
     assert_eq!(s.app.entry().unwrap().name, "item-02499.txt");
+}
+
+/// For the objects a deletion test writes and removes; the seeded ones stay.
+fn writer() -> aws_sdk_s3::Client {
+    let conf = aws_sdk_s3::Config::builder()
+        .behavior_version_latest()
+        .endpoint_url("http://127.0.0.1:5055")
+        .region(aws_sdk_s3::config::Region::new("us-east-1"))
+        .credentials_provider(aws_credential_types::Credentials::new(
+            "fixture", "fixture", None, None, "test",
+        ))
+        .force_path_style(true)
+        .build();
+    aws_sdk_s3::Client::from_conf(conf)
+}
+
+#[tokio::test]
+async fn a_read_only_store_refuses_to_delete() {
+    let removal = Removal { bucket: "docs".into(), keys: vec!["readme.md".into()], bytes: 0 };
+    let e = store().delete(&removal, |_, _| panic!("sent")).await.unwrap_err();
+    assert!(e.message.contains("read-only"), "{}", e.message);
+}
+
+#[tokio::test]
+async fn a_confirmed_prefix_is_deleted_and_its_neighbour_kept() {
+    let client = writer();
+    for key in ["trash/a.txt", "trash/sub/b.txt", "trashy.txt"] {
+        let body = aws_sdk_s3::primitives::ByteStream::from_static(b"x");
+        client.put_object().bucket("docs").key(key).body(body).send().await.unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::with(&[("access", "read-write")], "docs/", dir.path());
+    s.until(|a| !a.visible.is_empty()).await;
+    s.keys("/trash\n");
+    assert_eq!(s.app.entry().unwrap().name, "trash/");
+    s.keys("d");
+    s.until(|a| matches!(&a.overlay, Some(Overlay::Delete { removal: Some(_), .. }))).await;
+    let Some(Overlay::Delete { removal: Some(r), .. }) = &s.app.overlay else { panic!() };
+    assert_eq!(r.keys, ["trash/a.txt", "trash/sub/b.txt"]);
+    s.keys("y");
+    s.until(|a| a.deleting.is_none()).await;
+    assert_eq!(s.app.toast.as_ref().unwrap().text, "deleted 2 objects");
+    s.until(|a| a.entry().is_some_and(|e| e.name == "trashy.txt")).await;
+    let left = store().list(&Location::parse("docs/trash/"), None).await.unwrap();
+    assert!(left.entries.is_empty());
+    client.delete_object().bucket("docs").key("trashy.txt").send().await.unwrap();
 }

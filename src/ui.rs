@@ -226,6 +226,9 @@ impl Ui<'_, '_> {
         let conn = if app.choosing { "not connected".into() } else { clean(&app.conn.label()) };
         let uri = clean(&app.at.uri());
         let room = usize::from(area.width).saturating_sub(2);
+        // Always shown whole; the connection gives way first.
+        let access = if app.choosing { "" } else { app.conn.access() };
+        let room = room.saturating_sub(width(access) + 1);
         let conn = self.level.cut(&conn, room / 3);
         let left = room.saturating_sub(width(&conn) + 2);
         // The end of the path is what tells locations apart.
@@ -248,6 +251,12 @@ impl Ui<'_, '_> {
             Span::styled(uri, self.fg(Role::accent).add_modifier(Modifier::BOLD)),
             Span::raw(" ".repeat(gap)),
             self.span(Role::text_dim, conn),
+            Span::raw(" "),
+            if app.conn.writable {
+                Span::styled(access, self.fg(Role::warning).add_modifier(Modifier::BOLD))
+            } else {
+                self.span(Role::text_faint, access)
+            },
         ]);
         self.line(area, 0, line, None);
     }
@@ -429,7 +438,8 @@ impl Ui<'_, '_> {
             Some(Shown::Loading) => self.wrapped(inner, "loading", Role::text_dim),
             Some(Shown::Failed(e)) => {
                 let text = format!("{}\n\n{}: retry", e.message, app.keymap.label(Action::Refresh));
-                self.wrapped(inner, &text, Role::error);
+                let body = Rect { x: inner.x + 1, width: inner.width.saturating_sub(1), ..inner };
+                self.wrapped(body, &text, Role::error);
             }
             Some(Shown::Ready { .. }) => {
                 let rows = usize::from(inner.height);
@@ -552,6 +562,10 @@ impl Ui<'_, '_> {
                 }
             };
             spans.push(self.span(Role::info, text));
+        }
+        if let Some(d) = &app.deleting {
+            let text = format!("{} deleting {}/{} objects  ", self.level.spinner(app.ticks), d.done, d.total);
+            spans.push(self.span(Role::warning, text));
         }
         if let Some(toast) = &app.toast {
             let (role, prefix) = match toast.tone {
@@ -726,11 +740,16 @@ impl Ui<'_, '_> {
                             Choice::Connection(n) => (n, "seeek config"),
                             Choice::Profile(n) => (n, "AWS profile"),
                         };
-                        Line::from(vec![
+                        let conn = app.config.pick(c);
+                        let mut line = Line::from(vec![
                             self.span(Role::text_faint, format!("{kind:<12} ")),
                             self.span(Role::text, format!("{:<24} ", clean(name))),
-                            self.span(Role::text_dim, clean(app.config.pick(c).place())),
-                        ])
+                            self.span(Role::text_dim, clean(conn.place())),
+                        ]);
+                        if conn.writable {
+                            line.push_span(self.span(Role::warning, " read-write"));
+                        }
+                        line
                     })
                     .collect();
                 self.picker(area, inner, picker, rows);
@@ -755,11 +774,31 @@ impl Ui<'_, '_> {
                 let rows = CONFLICT.iter().map(|c| Line::from(self.span(Role::text, *c))).collect();
                 self.choices(Self::below(inner, 4), *cursor, rows);
             }
+            Overlay::Delete { targets, removal, .. } => self.delete(area, targets, removal.as_ref()),
+            Overlay::ReadOnly => {
+                let inner = self.dialog(area, "Read-only");
+                let text = format!(
+                    "{} is read-only; nothing was deleted.\n\nSet access = \"read-write\" on the connection to allow deleting.",
+                    clean(&app.conn.label())
+                );
+                let body = Rect { x: inner.x + 1, width: inner.width.saturating_sub(1), ..inner };
+                self.wrapped(body, &text, Role::error);
+            }
             Overlay::Quit => {
                 let inner = self.dialog(area, "Quit");
-                let text =
-                    format!("{} download(s) still running; unfinished files are discarded.", app.jobs.len());
-                self.line(inner, 0, Line::from(self.span(Role::warning, text)), None);
+                let mut y = 0;
+                if !app.jobs.is_empty() {
+                    let text = format!(
+                        "{} download(s) still running; unfinished files are discarded.",
+                        app.jobs.len()
+                    );
+                    self.line(inner, y, Line::from(self.span(Role::warning, text)), None);
+                    y += 1;
+                }
+                if app.deleting.is_some() {
+                    let text = "A deletion is still running; quitting stops it part way.";
+                    self.line(inner, y, Line::from(self.span(Role::warning, text)), None);
+                }
             }
             Overlay::Info(info) => self.info(area, info),
             Overlay::Log { cursor } => {
@@ -817,6 +856,34 @@ impl Ui<'_, '_> {
             ]);
             self.line(body, y as u16, line, None);
         }
+    }
+
+    fn delete(&mut self, area: Rect, targets: &[Target], removal: Option<&crate::s3::Removal>) {
+        let app = self.app;
+        let inner = self.dialog(area, "Delete");
+        let room = usize::from(inner.width).saturating_sub(1);
+        let what = match targets {
+            [one] if one.kind == Kind::Object => one.uri(),
+            [one] => format!("{} and everything below it", one.uri()),
+            many => format!("{} entries of {}", many.len(), app.at.uri()),
+        };
+        let what = self.level.cut(&clean(&what), room);
+        self.line(inner, 0, Line::from(self.span(Role::text, format!(" {what}"))), None);
+        let (text, role) = match removal {
+            None => (format!("{} listing what is below", self.level.spinner(app.ticks)), Role::info),
+            Some(r) => {
+                let n = r.keys.len();
+                let s = if n == 1 { "" } else { "s" };
+                (format!("y deletes {n} object{s} ({}) for good", size(r.bytes)), Role::warning)
+            }
+        };
+        let text = self.level.cut(&text, room);
+        let style = self.fg(role).add_modifier(Modifier::BOLD);
+        self.line(inner, 1, Line::from(Span::styled(format!(" {text}"), style)), None);
+        let asked = self.level.cut(&format!("as {}", clean(&app.conn.label())), room);
+        self.line(inner, 2, Line::from(self.span(Role::text_dim, format!(" {asked}"))), None);
+        let note = self.level.cut("irreversible unless the bucket keeps versions", room);
+        self.line(inner, 3, Line::from(self.span(Role::text_dim, format!(" {note}"))), None);
     }
 
     fn download(
