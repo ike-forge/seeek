@@ -32,7 +32,6 @@ pub enum Action {
     Top,
     HalfDown,
     HalfUp,
-    Back,
     Download,
     Delete,
     Info,
@@ -213,7 +212,6 @@ pub const SPECS: &[Spec] = &[
         "Global",
         "connect with another AWS profile or configured connection",
     ),
-    spec(Action::Back, "back", &["ctrl-o"], "back", "Global", "previous location in the history"),
     spec(
         Action::Cancel,
         "cancel",

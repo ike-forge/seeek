@@ -23,7 +23,6 @@ twice.
 | `z` | zoom the preview | LazyDB |
 | `C` | connections | LazyDB |
 | `ctrl-g` | go to a URI | free chord |
-| `ctrl-o` | back | vim |
 | `ctrl-t` | themes | shared vocabulary |
 | `ctrl-k` | cancel downloads and deletions | LazyDB; `Esc` would stop them by accident |
 | `L` `D` | command log, diagnostics | shifted: rare |
@@ -57,4 +56,4 @@ twice.
 
 - Letters free: `a c f m o p t u x`; `b e` only outside the preview
 - Shifted free: `A B E F H M O P Q R T U X Y Z`
-- Chords free: `f l n r v x y`; `ctrl-u` and `ctrl-w` edit inside text input
+- Chords free: `f l n o r v x y`; `ctrl-u` and `ctrl-w` edit inside text input

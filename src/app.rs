@@ -398,7 +398,6 @@ pub struct App {
     pub filtering: bool,
     pub marks: BTreeSet<String>,
     pub anchor: Option<usize>,
-    history: Vec<Location>,
     pub sort: Sort,
     pub reverse: bool,
     pub focus: Focus,
@@ -476,7 +475,6 @@ pub fn start(boot: Boot) -> (App, Vec<Effect>) {
         filtering: false,
         marks: BTreeSet::new(),
         anchor: None,
-        history: vec![],
         focus: Focus::Objects,
         preview: None,
         cache: vec![],
@@ -775,7 +773,6 @@ impl App {
             return;
         }
         self.save_view();
-        self.history.push(self.at.clone());
         self.enter(at, fx);
     }
 
@@ -1033,7 +1030,6 @@ impl App {
         self.conn = conn.clone();
         self.listings.clear();
         self.views.clear();
-        self.history.clear();
         self.cache.clear();
         self.preview = None;
         self.say(Tone::Info, format!("connection: {}", conn.label()));
@@ -1090,12 +1086,6 @@ impl App {
                     self.views.entry(up.clone()).or_default().cursor = key;
                     self.go(up, fx);
                     self.slide(false);
-                }
-            }
-            Action::Back => {
-                if let Some(at) = self.history.pop() {
-                    self.save_view();
-                    self.enter(at, fx);
                 }
             }
             Action::Mark => {
@@ -1404,7 +1394,6 @@ impl App {
             {
                 Some("enter a text object first: press l")
             }
-            Action::Back if self.history.is_empty() => Some("no earlier location"),
             Action::Parent if objects && self.at.is_root() => Some("already at the list of buckets"),
             Action::Next | Action::Prev if self.pager.matches.is_empty() => {
                 Some("no search matches: open a text object and press /")

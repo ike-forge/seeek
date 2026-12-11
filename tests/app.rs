@@ -284,16 +284,10 @@ fn a_conflict_does_not_steal_a_prompt() {
 }
 
 #[test]
-fn going_up_lands_on_where_we_came_from_and_back_returns() {
+fn h_goes_up_one_level() {
     let mut a = app();
-    let fx = keys(&mut a, "h");
-    let parent = vec![entry(Kind::Prefix, "a/", 0), entry(Kind::Prefix, "p/", 0)];
-    answer(&mut a, fx, &parent);
+    keys(&mut a, "h");
     assert_eq!(a.at.uri(), "s3://b/");
-    a.update(Msg::Key(Key::Ctrl('o')));
-    eprintln!("{:?} {:?} {:?} {}", names(&a), a.focus, a.filter.text, a.filtering);
-    assert_eq!(a.at.uri(), "s3://b/p/");
-    assert_eq!(a.cursor, 0);
 }
 
 #[test]
