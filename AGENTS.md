@@ -11,7 +11,7 @@ Read first; fetch the shared guidelines, do not rely on a copy:
 
 - **Never write to S3 outside the fixture.**
 - **Never run or test against anything but the fixture.** Picking a profile
-  with `c` drops `--endpoint` and reaches real AWS; when driving the app, set
+  with `C` drops `--endpoint` and reaches real AWS; when driving the app, set
   `AWS_ENDPOINT_URL=http://127.0.0.1:5055` and a throwaway `HOME`.
 - **A new setting goes in `SETTINGS`**, a new binding in `SPECS`, a new colour
   in `roles!`. Decide `local` for every setting.

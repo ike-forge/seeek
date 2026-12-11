@@ -661,7 +661,7 @@ fn keys_raw(a: &mut App, key: Key) -> Vec<Effect> {
 fn only_text_is_entered() {
     let mut a = app();
     binary(&mut a);
-    for key in [Key::Char('l'), Key::Enter, Key::Char('+')] {
+    for key in [Key::Char('l'), Key::Enter, Key::Char('z')] {
         keys_raw(&mut a, key);
         assert!(a.focus == Focus::Objects && !a.zoom, "{key:?}");
     }

@@ -49,7 +49,7 @@ seeek --config=./minio.toml
   and size, and deletes only on `y`. Connections are `read-only` unless
   `access = "read-write"`; the header always shows which, and `d` on a
   read-only one explains instead.
-- **Connections** (`c`): switch between AWS profiles and configured connections.
+- **Connections** (`C`): switch between AWS profiles and configured connections.
   Asked at startup when `[connections.*]` exist and neither `connection` nor any
   connection setting is given; nothing is contacted before the answer.
 - **Command log** (`L`): the `aws` command line equivalent of what ran.

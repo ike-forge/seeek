@@ -19,13 +19,13 @@ twice.
 | `r` | refresh | LazyGit |
 | `[` `]` | Preview, Raw, Info | LazyGit |
 | `J` `K` | scroll the preview from the list | yazi |
-| `z` | wrap lines | free |
-| `+` | zoom the preview | LazyGit's screen mode |
-| `c` | connections | see below |
+| `W` | wrap lines | free |
+| `z` | zoom the preview | LazyDB |
+| `C` | connections | LazyDB |
 | `ctrl-g` | go to a URI | free chord |
 | `ctrl-o` | back | vim |
 | `ctrl-t` | themes | shared vocabulary |
-| `ctrl-x` | cancel downloads and deletions | free chord; `Esc` would stop them by accident |
+| `ctrl-k` | cancel downloads and deletions | LazyDB; `Esc` would stop them by accident |
 | `L` `D` | command log, diagnostics | shifted: rare |
 | `?`, `ctrl-p` | palette | shared vocabulary |
 | `Esc` `q` `ctrl-c` | leave, quit, quit now | shared vocabulary |
@@ -42,7 +42,6 @@ twice.
 - A `y` without selection takes the line; there are no operators or counts.
 - `[` `]` `J` `K` act on the preview from the list, as in yazi: it always shows
   the list's cursor row.
-- `c` is connections, not create: seeek creates nothing.
 - `y` confirms a deletion, as in the quit prompt; the dialog opens on `d`
   itself, so a `y` meant as yank never meets it.
 
@@ -56,6 +55,6 @@ twice.
 
 ## Budget
 
-- Letters free: `a f m o p t u x`; `b e` only outside the preview
-- Shifted free: `A B C E F H M O P Q R T U W X Y Z`
-- Chords free: `f k l n r v y`; `ctrl-u` and `ctrl-w` edit inside text input
+- Letters free: `a c f m o p t u x`; `b e` only outside the preview
+- Shifted free: `A B E F H M O P Q R T U X Y Z`
+- Chords free: `f l n r v x y`; `ctrl-u` and `ctrl-w` edit inside text input

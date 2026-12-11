@@ -38,7 +38,7 @@ every result comes back as a `Msg`. `ui.rs` draws and decides nothing;
 - **Downloads go through a temporary sibling** renamed at the end; a drop guard
   removes it, cancellation included.
 - **A picked connection inherits nothing but transport settings**, so one
-  endpoint never sees another's credentials. It applies to `c`; a connection
+  endpoint never sees another's credentials. It applies to `C`; a connection
   selected at startup is a layer like any other.
 - **Project files are fenced**: no secrets, no credential file paths
   (`credential_process` runs commands), no TLS or billing settings.
