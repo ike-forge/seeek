@@ -33,7 +33,8 @@ twice.
 ## Deviations
 
 - No panel numbers and no `Tab`: the columns are one path, left to right, and
-  `h` `l` walk it. The preview takes focus only on text.
+  `h` `l` walk it. The preview takes focus only on text; focused, it takes two
+  columns and the list moves into the parent's.
 - In the focused preview `h` leaves only from column 0, `Esc` from anywhere
   (after the selection and the search), and `w` is a word motion: download is
   `ctrl-e` there.

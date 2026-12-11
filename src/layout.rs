@@ -40,8 +40,18 @@ impl Areas {
     }
 }
 
+/// What the columns serve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Browse,
+    /// The preview has focus: the list takes the parent's column and the
+    /// preview the other two, one step along the path.
+    Read,
+    Zoom,
+}
+
 /// One to one and a half to the rest, like the panels of a file manager.
-pub fn compute(width: u16, height: u16, zoom: bool) -> Areas {
+pub fn compute(width: u16, height: u16, mode: Mode) -> Areas {
     let body = height.saturating_sub(3);
     let line = |y| Rect::new(0, y, width, 1);
     let mut areas = Areas {
@@ -50,8 +60,15 @@ pub fn compute(width: u16, height: u16, zoom: bool) -> Areas {
         bar: line(height.saturating_sub(1)),
         ..Areas::default()
     };
-    if zoom {
+    if mode == Mode::Zoom {
         areas.preview = Rect::new(0, 1, width, body);
+        return areas;
+    }
+    if mode == Mode::Read && width >= PARENT_FROM {
+        let objects = width / 6;
+        areas.parent = Rect::new(0, 1, 0, body);
+        areas.objects = Rect::new(0, 1, objects, body);
+        areas.preview = Rect::new(objects, 1, width - objects, body);
         return areas;
     }
     let parent = if width >= PARENT_FROM { width / 6 } else { 0 };

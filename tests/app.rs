@@ -449,7 +449,8 @@ fn the_mouse_selects_opens_and_runs_the_bar() {
     assert_eq!(a.cursor, 2);
     a.update(Msg::Mouse(Mouse::Double, objects.x + 3, objects.y + 3));
     assert_eq!(a.focus, Focus::Preview);
-    a.update(Msg::Mouse(Mouse::Click, objects.x + 3, objects.y + 1));
+    let reading = a.areas().objects;
+    a.update(Msg::Mouse(Mouse::Click, reading.x + 3, reading.y + 1));
     let x = frame(&a).lines().last().unwrap().find("download").unwrap();
     a.update(Msg::Mouse(Mouse::Click, x as u16, a.size.1 - 1));
     assert!(matches!(a.overlay, Some(Overlay::Download { .. })));
@@ -770,6 +771,24 @@ fn stepping_right_slides_the_columns_into_place() {
     }
     assert_eq!(frames, 13);
     assert_eq!(a.drawn().objects, end.objects);
+}
+
+#[test]
+fn the_focused_preview_takes_two_columns_and_the_list_the_parents() {
+    let mut a = app();
+    let browse = a.areas();
+    keys(&mut a, "j\n");
+    let read = a.areas();
+    assert_eq!((read.parent.width, read.objects), (0, browse.parent));
+    assert_eq!((read.preview.x, read.preview.right()), (browse.objects.x, browse.preview.right()));
+    assert!(a.sliding() && a.drawn().objects == browse.objects);
+    while a.sliding() {
+        a.update(Msg::Frame);
+    }
+    let shown = frame(&a);
+    assert!(shown.contains("a.md") && shown.contains("# Title"), "{shown}");
+    keys(&mut a, "\u{1b}");
+    assert_eq!(a.areas().objects, browse.objects);
 }
 
 #[test]

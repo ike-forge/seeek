@@ -125,7 +125,7 @@ or `[keys]`.
 | `sort` | `"name"` | name, size or modified |
 | `reverse` | `false` | reverse the sort |
 | `wrap` | `true` | wrap long preview lines |
-| `transition` | `200` | milliseconds the columns slide on h and l; 0: instant |
+| `transition` | `200` | milliseconds the columns slide on h and l, and into the preview; 0: instant |
 | `theme` | `"seek-dark"` | a built-in or [themes.*] name; ctrl-t lists them |
 | `background` | `"theme"` | theme, terminal or #rrggbb |
 | `glyphs` | `"nerd"` | nerd, unicode or ascii; without a Nerd Font pick unicode |

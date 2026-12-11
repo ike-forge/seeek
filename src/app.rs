@@ -525,7 +525,12 @@ impl App {
     }
 
     pub fn areas(&self) -> layout::Areas {
-        layout::compute(self.size.0, self.size.1, self.zoom)
+        let mode = match (self.zoom, self.focus) {
+            (true, _) => layout::Mode::Zoom,
+            (false, Focus::Preview) => layout::Mode::Read,
+            (false, Focus::Objects) => layout::Mode::Browse,
+        };
+        layout::compute(self.size.0, self.size.1, mode)
     }
 
     /// The areas as drawn: [`Self::areas`] part way through a slide.
@@ -565,6 +570,20 @@ impl App {
             }
         } else {
             Slide { parent: edge(0), objects: areas.parent, preview: areas.objects, frame: 0, frames }
+        });
+    }
+
+    /// Moves the columns from `from` to where they stand now; a zoom is
+    /// instant both ways.
+    fn glide(&mut self, from: layout::Areas) {
+        let frames = self.config.int("transition").div_ceil(FRAME_MS);
+        let zoomed = self.zoom || from.objects.width == 0;
+        self.slide = (frames > 0 && !zoomed).then_some(Slide {
+            parent: from.parent,
+            objects: from.objects,
+            preview: from.preview,
+            frame: 0,
+            frames,
         });
     }
 
@@ -738,7 +757,10 @@ impl App {
         self.anchor = None;
         self.cursor = 0;
         self.offset = 0;
-        self.focus = Focus::Objects;
+        if self.focus == Focus::Preview {
+            self.focus = Focus::Objects;
+            self.relayout(fx);
+        }
         self.ensure(&at, fx);
         // The parent column; a denied parent must not disturb the listing.
         if let Some(up) = at.parent().filter(|up| !up.is_root() || self.conn.bucket.is_empty()) {
@@ -1283,12 +1305,17 @@ impl App {
             self.say(Tone::Info, "no text to read here");
             return;
         }
+        let from = self.drawn();
+        let was = (self.focus, self.zoom);
         self.focus = Focus::Preview;
         self.marks.clear();
         self.anchor = None;
         // Too narrow for the panel beside the list.
         if self.areas().preview.width == 0 {
             self.zoom = true;
+        }
+        if was != (self.focus, self.zoom) {
+            self.glide(from);
             self.relayout(fx);
         }
         // `J` and `K` may have scrolled past the cursor.
@@ -1296,10 +1323,13 @@ impl App {
     }
 
     fn focus_objects(&mut self, fx: &mut Vec<Effect>) {
+        let from = self.drawn();
+        let was = (self.focus, self.zoom);
         self.focus = Focus::Objects;
         self.pager.deselect();
-        if self.zoom {
-            self.zoom = false;
+        self.zoom = false;
+        if was != (self.focus, self.zoom) {
+            self.glide(from);
             self.relayout(fx);
         }
     }
