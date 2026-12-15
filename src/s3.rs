@@ -137,13 +137,15 @@ pub struct Removal {
 
 /// DeleteObjects takes at most this many keys.
 const DELETE_BATCH: usize = 1000;
-/// A deletion reports progress in about this many steps; batches never go below
-/// `DELETE_MIN`, where round trips would outweigh the finer progress.
+/// Aims for 20 progress steps; rounding the batch up to one significant digit
+/// (10, 20, … 100, 200, …) keeps the count round and can halve the steps.
 const DELETE_STEPS: usize = 20;
-const DELETE_MIN: usize = 100;
+const DELETE_MIN: usize = 10;
 
 fn delete_batch(total: usize) -> usize {
-    total.div_ceil(DELETE_STEPS).clamp(DELETE_MIN, DELETE_BATCH)
+    let raw = total.div_ceil(DELETE_STEPS).max(DELETE_MIN);
+    let unit = 10usize.pow(raw.ilog10());
+    (raw.div_ceil(unit) * unit).min(DELETE_BATCH)
 }
 
 /// Outscale rejects DeleteObjects without a Content-MD5; the SDK sends only a CRC32.
@@ -739,10 +741,13 @@ mod tests {
     }
 
     #[test]
-    fn delete_batches_grow_with_the_count_within_the_api_limit() {
-        assert_eq!(delete_batch(0), DELETE_MIN);
-        assert_eq!(delete_batch(1212), DELETE_MIN);
+    fn delete_batches_are_round_and_within_the_api_limit() {
+        assert_eq!(delete_batch(0), 10);
+        assert_eq!(delete_batch(180), 10);
+        assert_eq!(delete_batch(1212), 70);
         assert_eq!(delete_batch(4000), 200);
-        assert_eq!(delete_batch(1_000_000), DELETE_BATCH);
+        assert_eq!(delete_batch(6860), 400);
+        assert_eq!(delete_batch(20_000), 1000);
+        assert_eq!(delete_batch(1_000_000), 1000);
     }
 }
