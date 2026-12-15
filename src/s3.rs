@@ -15,8 +15,9 @@ use aws_sdk_s3::Client;
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::types::{Delete, Object, ObjectIdentifier, RequestPayer};
 use aws_smithy_http_client::tls;
-use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
+use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
 use aws_types::os_shim_internal::{Env, Fs};
+use md5::{Digest, Md5};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::OnceCell;
 
@@ -136,6 +137,14 @@ pub struct Removal {
 
 /// DeleteObjects takes at most this many keys.
 const DELETE_BATCH: usize = 1000;
+
+/// Outscale rejects DeleteObjects without a Content-MD5; the SDK sends only a CRC32.
+fn content_md5(request: &mut HttpRequest) {
+    if let Some(body) = request.body().bytes() {
+        let digest = aws_smithy_types::base64::encode(Md5::digest(body));
+        request.headers_mut().insert("content-md5", digest);
+    }
+}
 
 pub struct Store {
     conn: Connection,
@@ -435,6 +444,8 @@ impl Store {
                     .bucket(bucket)
                     .delete(delete.clone())
                     .set_request_payer(self.payer())
+                    .customize()
+                    .mutate_request(content_md5)
                     .send()
                     .await;
                 match sent {
@@ -704,4 +715,18 @@ pub async fn profiles(conn: &Connection, home: Option<&Path>) -> Vec<String> {
         loaded.map(|set| set.profiles().map(str::to_owned).collect()).unwrap_or_default();
     names.sort();
     names
+}
+
+#[cfg(test)]
+mod tests {
+    use aws_smithy_types::body::SdkBody;
+
+    use super::*;
+
+    #[test]
+    fn content_md5_is_the_base64_digest_of_the_body() {
+        let mut request = HttpRequest::new(SdkBody::from("hello"));
+        content_md5(&mut request);
+        assert_eq!(request.headers().get("content-md5"), Some("XUFAKrxLKna5cZ2REBfFkg=="));
+    }
 }
