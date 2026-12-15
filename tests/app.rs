@@ -608,6 +608,32 @@ fn asked(top: &str, location: Option<&str>) -> (App, Vec<Effect>) {
 }
 
 #[test]
+fn long_connections_line_up_and_cut_the_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.toml");
+    let host = "https://oos.cloudgouv-eu-west-1.outscale.example.com";
+    let body = format!(
+        "[connections.customer-prod-nomadic]\nendpoint='{host}'\n\
+         [connections.prod]\nendpoint='{host}'\naccess='read-write'\n"
+    );
+    std::fs::write(&path, body).unwrap();
+    let (a, _) = start(Boot {
+        config: Config::load(&Sources { explicit: Some(path), ..Sources::default() }).unwrap(),
+        location: None,
+        depth: Depth::True,
+        size: (90, 20),
+        home: None,
+        cwd: "/w".into(),
+    });
+    let screen = frame(&a);
+    let rows: Vec<&str> = screen.lines().filter(|l| l.contains("seeek config")).collect();
+    assert_eq!(rows.len(), 2, "{screen}");
+    let at = |row: &str| row[..row.find("oos.").unwrap()].chars().count();
+    assert_eq!(at(rows[0]), at(rows[1]), "{screen}");
+    assert!(rows[1].contains("… read-write"), "{screen}");
+}
+
+#[test]
 fn an_open_choice_of_connection_is_asked_before_anything_is_contacted() {
     let (mut a, fx) = asked("", Some("b/p/"));
     assert!(matches!(fx[..], [Effect::Profiles { .. }]), "{fx:?}");

@@ -795,29 +795,35 @@ impl Ui<'_, '_> {
                     self.picker(area, inner, picker, vec![]);
                     return;
                 }
+                // The name column fits the longest name, up to a third of the row;
+                // the host takes what is left, both cut with an ellipsis.
+                let room = usize::from(inner.width).saturating_sub(1 + 13);
+                let names: Vec<String> = choices
+                    .iter()
+                    .map(|c| match c {
+                        Choice::Connection(n) | Choice::Profile(n) => clean(n),
+                    })
+                    .collect();
+                let column = names.iter().map(|n| width(n)).max().unwrap_or(0).clamp(24, (room / 3).max(24));
                 let rows = choices
                     .iter()
-                    .map(|c| {
-                        let (name, kind) = match c {
-                            Choice::Connection(n) => (n, "seeek config"),
-                            Choice::Profile(n) => (n, "AWS profile"),
+                    .zip(names)
+                    .map(|(c, name)| {
+                        let kind = match c {
+                            Choice::Connection(_) => "seeek config",
+                            Choice::Profile(_) => "AWS profile",
                         };
                         let conn = app.config.pick(c);
-                        let name = clean(name);
+                        let access = if conn.writable { " read-write" } else { "" };
                         let mut spans = vec![self.span(Role::text_faint, format!("{kind:<12} "))];
-                        spans.extend(self.found(
-                            &name,
-                            fuzzy.as_ref(),
-                            width(&name).max(24),
-                            self.fg(Role::text),
-                        ));
+                        spans.extend(self.found(&name, fuzzy.as_ref(), column, self.fg(Role::text)));
+                        let left = room.saturating_sub(column + 1 + access.len());
                         spans.push(Span::raw(" "));
-                        spans.push(self.span(Role::text_dim, clean(conn.place())));
-                        let mut line = Line::from(spans);
-                        if conn.writable {
-                            line.push_span(self.span(Role::warning, " read-write"));
+                        spans.push(self.span(Role::text_dim, self.level.cut(&clean(conn.place()), left)));
+                        if !access.is_empty() {
+                            spans.push(self.span(Role::warning, access));
                         }
-                        line
+                        Line::from(spans)
                     })
                     .collect();
                 self.picker(area, inner, picker, rows);
