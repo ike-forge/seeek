@@ -1901,7 +1901,9 @@ impl App {
             Overlay::ReadOnly => 4,
             Overlay::Quit => 2,
         };
-        self.areas().dialog(self.size.0, self.size.1, rows)
+        // Connections show a name, a host and the access on one row.
+        let widest = if matches!(overlay, Overlay::Connections(_)) { 116 } else { 84 };
+        self.areas().dialog(self.size.0, self.size.1, rows, widest)
     }
 
     /// Right-aligned on the dialog's last row; those that do not fit are left out.

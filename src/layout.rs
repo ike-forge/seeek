@@ -31,9 +31,9 @@ impl Areas {
         usize::from(self.preview.width.saturating_sub(2)).max(20)
     }
 
-    /// A centred dialog for `rows` of content.
-    pub fn dialog(&self, width: u16, height: u16, rows: usize) -> Rect {
-        let w = width.saturating_sub(4).min(84);
+    /// A centred dialog for `rows` of content, at most `widest` columns.
+    pub fn dialog(&self, width: u16, height: u16, rows: usize, widest: u16) -> Rect {
+        let w = width.saturating_sub(4).min(widest);
         let wanted = u16::try_from(rows).unwrap_or(u16::MAX).saturating_add(2 + FOOTER);
         let h = wanted.min(height.saturating_sub(4).min(22)).max(3).min(height);
         Rect::new((width - w) / 2, (height - h) / 2, w, h)
