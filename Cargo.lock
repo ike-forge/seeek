@@ -2813,6 +2813,7 @@ dependencies = [
  "flate2",
  "futures",
  "html2text",
+ "md-5",
  "pulldown-cmark",
  "ratatui",
  "serde_json",
