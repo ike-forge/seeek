@@ -42,7 +42,7 @@ macro_rules! roles {
 }
 
 roles! {
-    background, selection, marked_bg, match_bg, border, border_focused,
+    background, selection, marked_bg, match_bg, matched, border, border_focused,
     text, text_dim, text_faint, accent, shortcut, success, warning, error, info,
     bucket, prefix, object,
     keyword, string, number, comment, function, heading, link,
@@ -53,6 +53,7 @@ const SEEK_DARK: Palette = Palette {
     selection: 0x2a3b4c,
     marked_bg: 0x22303c,
     match_bg: 0x4a3d14,
+    matched: 0xaed289,
     border: 0x4d5f70,
     border_focused: 0x5fd0c5,
     text: 0xe6edf3,
@@ -81,6 +82,7 @@ const SEEK_LIGHT: Palette = Palette {
     selection: 0xdbe9ef,
     marked_bg: 0xe8f1f4,
     match_bg: 0xf7ebbd,
+    matched: 0x426803,
     border: 0xa5b5c1,
     border_focused: 0x00665e,
     text: 0x1d262e,
@@ -105,7 +107,7 @@ const SEEK_LIGHT: Palette = Palette {
 };
 
 /// Catppuccin's roles, in the order the flavour tables list them.
-const fn catppuccin(c: [u32; 16]) -> Palette {
+const fn catppuccin(c: [u32; 17]) -> Palette {
     let [
         base,
         _,
@@ -123,12 +125,14 @@ const fn catppuccin(c: [u32; 16]) -> Palette {
         peach,
         green,
         red,
+        flamingo,
     ] = c;
     Palette {
         background: base,
         selection: surface1,
         marked_bg: surface0,
         match_bg: surface1,
+        matched: flamingo,
         border: surface1,
         border_focused: blue,
         text,
@@ -155,19 +159,19 @@ const fn catppuccin(c: [u32; 16]) -> Palette {
 
 const LATTE: Palette = catppuccin([
     0xeff1f5, 0xe6e9ef, 0xccd0da, 0xbcc0cc, 0x8c8fa1, 0x6c6f85, 0x5c5f77, 0x4c4f69, 0xdf8e1d, 0x179299,
-    0x8839ef, 0x1e66f5, 0x04a5e5, 0xfe640b, 0x40a02b, 0xd20f39,
+    0x8839ef, 0x1e66f5, 0x04a5e5, 0xfe640b, 0x40a02b, 0xd20f39, 0xdd7878,
 ]);
 const FRAPPE: Palette = catppuccin([
     0x303446, 0x292c3c, 0x414559, 0x51576d, 0x838ba7, 0xa5adce, 0xb5bfe2, 0xc6d0f5, 0xe5c890, 0x81c8be,
-    0xca9ee6, 0x8caaee, 0x99d1db, 0xef9f76, 0xa6d189, 0xe78284,
+    0xca9ee6, 0x8caaee, 0x99d1db, 0xef9f76, 0xa6d189, 0xe78284, 0xeebebe,
 ]);
 const MACCHIATO: Palette = catppuccin([
     0x24273a, 0x1e2030, 0x363a4f, 0x494d64, 0x8087a2, 0xa5adcb, 0xb8c0e0, 0xcad3f5, 0xeed49f, 0x8bd5ca,
-    0xc6a0f6, 0x8aadf4, 0x91d7e3, 0xf5a97f, 0xa6da95, 0xed8796,
+    0xc6a0f6, 0x8aadf4, 0x91d7e3, 0xf5a97f, 0xa6da95, 0xed8796, 0xf0c6c6,
 ]);
 const MOCHA: Palette = catppuccin([
     0x1e1e2e, 0x181825, 0x313244, 0x45475a, 0x7f849c, 0xa6adc8, 0xbac2de, 0xcdd6f4, 0xf9e2af, 0x94e2d5,
-    0xcba6f7, 0x89b4fa, 0x89dceb, 0xfab387, 0xa6e3a1, 0xf38ba8,
+    0xcba6f7, 0x89b4fa, 0x89dceb, 0xfab387, 0xa6e3a1, 0xf38ba8, 0xf2cdcd,
 ]);
 
 const fn solarized(base: u32, highlight: u32, text: u32, dim: u32, faint: u32) -> Palette {
@@ -176,6 +180,7 @@ const fn solarized(base: u32, highlight: u32, text: u32, dim: u32, faint: u32) -
         selection: highlight,
         marked_bg: highlight,
         match_bg: highlight,
+        matched: 0x859900,
         border: faint,
         border_focused: 0x268bd2,
         text,
@@ -205,6 +210,7 @@ const DRACULA: Palette = Palette {
     selection: 0x44475a,
     marked_bg: 0x44475a,
     match_bg: 0x44475a,
+    matched: 0xf1fa8c,
     border: 0x6272a4,
     border_focused: 0xbd93f9,
     text: 0xf8f8f2,
@@ -323,6 +329,11 @@ impl Theme {
 
     pub fn fg(&self, role: Role) -> Style {
         Style::new().fg(self.color(self.palette.get(role)))
+    }
+
+    /// Foreground only, so a match keeps the row's background.
+    pub fn matched(&self) -> Style {
+        self.fg(Role::matched).add_modifier(Modifier::BOLD)
     }
 
     /// Background only, so a row keeps its colours. Without colour, reversed.

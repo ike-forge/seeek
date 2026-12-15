@@ -131,6 +131,24 @@ fn frame(app: &App) -> String {
         .collect()
 }
 
+/// The lit characters of each row that contains `needle`, joined.
+fn lit(app: &App, needle: &str) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(app.size.0, app.size.1)).unwrap();
+    terminal.draw(|f| seeek::ui::draw(app, f)).unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    let matched = app.style().matched();
+    (0..app.size.1)
+        .filter(|y| (0..app.size.0).map(|x| buffer[(x, *y)].symbol()).collect::<String>().contains(needle))
+        .map(|y| {
+            (0..app.size.0)
+                .map(|x| &buffer[(x, y)])
+                .filter(|c| c.fg == matched.fg.unwrap() && c.modifier.contains(matched.add_modifier))
+                .map(|c| c.symbol().to_owned())
+                .collect()
+        })
+        .collect()
+}
+
 #[test]
 fn prefixes_come_first_and_sorting_keeps_the_cursor() {
     let mut a = app();
@@ -198,6 +216,15 @@ fn the_filter_is_fuzzy() {
     assert_eq!(names(&a), ["c.txt"]);
     keys(&mut a, "\u{1b}/txb\n");
     assert!(names(&a).is_empty(), "letters must come in order");
+}
+
+#[test]
+fn the_filter_lights_the_letters_it_matched() {
+    let mut a = app();
+    keys(&mut a, "/btx");
+    assert_eq!(lit(&a, "b.txt"), ["btx"]);
+    keys(&mut a, "\u{1b}");
+    assert_eq!(lit(&a, "b.txt"), [""], "no filter, nothing lit");
 }
 
 #[test]
@@ -413,6 +440,15 @@ fn the_palette_finds_actions_in_the_users_words() {
         assert_eq!(a.palette_rows(query).first().map(|s| s.action), Some(action), "{query}");
     }
     assert_eq!(a.palette_rows("").len(), SPECS.len());
+}
+
+#[test]
+fn the_palette_lights_the_match_in_the_name_or_the_help() {
+    let mut a = app();
+    keys(&mut a, "?/downl");
+    assert!(lit(&a, "download").iter().any(|l| l == "downl"), "{}", frame(&a));
+    keys(&mut a, "\u{1b}\u{1b}?/export");
+    assert!(lit(&a, "save, write").iter().any(|l| l == "export"), "{}", frame(&a));
 }
 
 #[test]

@@ -1,5 +1,7 @@
 //! Draws [`App`]; decides nothing.
 
+use std::ops::Range;
+
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
@@ -13,6 +15,7 @@ use crate::app::{
     overlay_offset,
 };
 use crate::config::Choice;
+use crate::fuzzy::Fuzzy;
 use crate::keys::Action;
 use crate::layout::{FOOTER, MIN_HEIGHT, MIN_WIDTH};
 use crate::location::Location;
@@ -115,6 +118,44 @@ fn flash(line: &mut Line<'_>) -> Style {
     Style::default().add_modifier(Modifier::REVERSED)
 }
 
+/// `text` split at `ranges`, the hits in `matched` over `base`. `ranges` are
+/// sorted, disjoint and on character boundaries; past `keep` they are dropped,
+/// so a cut string does not light its ellipsis.
+fn lit(text: &str, ranges: &[Range<usize>], keep: usize, base: Style, matched: Style) -> Vec<Span<'static>> {
+    let matched = base.patch(matched);
+    let mut spans = Vec::with_capacity(ranges.len() * 2 + 1);
+    let mut at = 0;
+    for range in ranges {
+        let end = range.end.min(keep);
+        if range.start < at || range.start >= end || !text.is_char_boundary(end) {
+            continue;
+        }
+        if at < range.start {
+            spans.push(Span::styled(text[at..range.start].to_owned(), base));
+        }
+        spans.push(Span::styled(text[range.start..end].to_owned(), matched));
+        at = end;
+    }
+    if at < text.len() || spans.is_empty() {
+        spans.push(Span::styled(text[at..].to_owned(), base));
+    }
+    spans
+}
+
+/// The palette matches the name alone first, then the name and help as one
+/// string; the hits split back into the two.
+fn palette_hits(fuzzy: Option<&Fuzzy>, name: &str, help: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    let Some(fuzzy) = fuzzy else { return (vec![], vec![]) };
+    if let Some(hit) = fuzzy.find(name) {
+        return (hit.ranges, vec![]);
+    }
+    let Some(hit) = fuzzy.find(&format!("{name} {help}")) else { return (vec![], vec![]) };
+    let skip = name.len() + 1;
+    let named = hit.ranges.iter().filter(|r| r.start < name.len()).map(|r| r.start..r.end.min(name.len()));
+    let helped = hit.ranges.iter().filter(|r| r.end > skip).map(|r| r.start.max(skip) - skip..r.end - skip);
+    (named.collect(), helped.collect())
+}
+
 fn icon(entry: &Entry) -> (Glyph, Role) {
     match entry.kind {
         Kind::Bucket => (Glyph::Bucket, Role::bucket),
@@ -170,6 +211,24 @@ impl Ui<'_, '_> {
 
     fn span<'s>(&self, role: Role, text: impl Into<std::borrow::Cow<'s, str>>) -> Span<'s> {
         Span::styled(text, self.fg(role))
+    }
+
+    /// `text` cut to `cells` and padded to them, what `fuzzy` hit in it lit.
+    fn found(&self, text: &str, fuzzy: Option<&Fuzzy>, cells: usize, base: Style) -> Vec<Span<'static>> {
+        let ranges = fuzzy.and_then(|f| f.find(text)).map(|h| h.ranges).unwrap_or_default();
+        self.hits(text, &ranges, cells, base)
+    }
+
+    fn hits(&self, text: &str, ranges: &[Range<usize>], cells: usize, base: Style) -> Vec<Span<'static>> {
+        let cut = self.level.cut(text, cells);
+        let marker = self.level.glyph(Glyph::Ellipsis);
+        let keep = if cut == text { cut.len() } else { cut.strip_suffix(marker).unwrap_or(&cut).len() };
+        let mut spans = lit(&cut, ranges, keep, base, self.theme.matched());
+        let pad = cells.saturating_sub(width(&cut));
+        if pad > 0 {
+            spans.push(Span::styled(" ".repeat(pad), base));
+        }
+        spans
     }
 
     fn line(&mut self, area: Rect, y: u16, line: Line<'_>, wash: Option<Style>) {
@@ -261,7 +320,7 @@ impl Ui<'_, '_> {
         self.line(area, 0, line, None);
     }
 
-    fn row(&self, entry: &Entry, cells: usize, detail: bool) -> Line<'static> {
+    fn row(&self, entry: &Entry, cells: usize, detail: bool, fuzzy: Option<&Fuzzy>) -> Line<'static> {
         let (glyph, role) = icon(entry);
         let mut name = entry.name.clone();
         if entry.kind == Kind::Bucket {
@@ -276,14 +335,10 @@ impl Ui<'_, '_> {
             true => format!(" {bytes:>6}"),
         };
         let room = cells.saturating_sub(width(&info) + 2);
-        let name = self.level.cut(&name, room);
-        let pad = " ".repeat(room.saturating_sub(width(&name)));
-        Line::from(vec![
-            self.span(role, format!("{} ", self.level.glyph(glyph))),
-            self.span(role, name),
-            Span::raw(pad),
-            self.span(Role::text_faint, info),
-        ])
+        let mut spans = vec![self.span(role, format!("{} ", self.level.glyph(glyph)))];
+        spans.extend(self.found(&name, fuzzy, room, self.fg(role)));
+        spans.push(self.span(Role::text_faint, info));
+        Line::from(spans)
     }
 
     fn parent(&mut self, area: Rect) {
@@ -301,13 +356,14 @@ impl Ui<'_, '_> {
             title.push(self.span(Role::text_faint, format!(" /{}", clean(filter))));
         }
         let inner = self.panel(area, Line::from(title), false);
+        let fuzzy = Fuzzy::new(filter);
         let at = entries.iter().position(|e| e.key == app.at.key_in_parent());
         let rows = usize::from(inner.height);
         let offset = overlay_offset(at.unwrap_or(0), rows);
         for (y, entry) in entries.iter().enumerate().skip(offset).take(rows) {
             let here = Some(y) == at;
             let mark = if here { self.level.glyph(Glyph::Cursor) } else { " " };
-            let mut line = self.row(entry, usize::from(inner.width).saturating_sub(1), false);
+            let mut line = self.row(entry, usize::from(inner.width).saturating_sub(1), false, fuzzy.as_ref());
             line.spans.insert(0, self.span(Role::text_dim, mark));
             let wash = here.then(|| self.theme.wash(Role::marked_bg));
             self.line(inner, (y - offset) as u16, line, wash);
@@ -343,13 +399,14 @@ impl Ui<'_, '_> {
             return;
         }
         let cells = usize::from(inner.width).saturating_sub(1);
+        let fuzzy = Fuzzy::new(&app.filter.text);
         for (y, row) in (app.offset..app.visible.len()).take(usize::from(inner.height)).enumerate() {
             let Some(entry) = listing.entries.get(app.visible[row]) else {
                 continue;
             };
             let cursor = row == app.cursor;
             let marked = app.marks.contains(&entry.key) || app.ranged(row);
-            let mut line = self.row(entry, cells, true);
+            let mut line = self.row(entry, cells, true, fuzzy.as_ref());
             let bar = if cursor { self.level.glyph(Glyph::Cursor) } else { " " };
             line.spans.insert(0, self.span(Role::border_focused, if focused { bar } else { " " }));
             let lit =
@@ -538,7 +595,7 @@ impl Ui<'_, '_> {
             return;
         }
         for (y, entry) in listing.entries.iter().take(usize::from(area.height)).enumerate() {
-            let line = self.row(entry, usize::from(area.width), true);
+            let line = self.row(entry, usize::from(area.width), true, None);
             self.line(area, y as u16, line, None);
         }
     }
@@ -694,6 +751,7 @@ impl Ui<'_, '_> {
         match overlay {
             Overlay::Palette(picker) => {
                 let inner = self.dialog(area, "Commands");
+                let fuzzy = Fuzzy::new(&picker.search.text);
                 let rows = app
                     .palette_rows(&picker.search.text)
                     .into_iter()
@@ -701,15 +759,18 @@ impl Ui<'_, '_> {
                         // A disabled command is greyed out whole, its help unchanged.
                         let off = app.unavailable(s.action).is_some();
                         let role = |on| if off { Role::border } else { on };
-                        Line::from(vec![
+                        let (name, help) = palette_hits(fuzzy.as_ref(), s.name, s.help);
+                        let mut spans = vec![
                             self.span(
                                 role(Role::shortcut),
                                 format!("{:<9}", app.keymap.label_in(s.action, app.focus == Focus::Preview)),
                             ),
                             self.span(role(Role::text_faint), format!("{:<8} ", s.group)),
-                            self.span(role(Role::text), format!("{:<21}", s.name)),
-                            self.span(role(Role::text_dim), s.help),
-                        ])
+                        ];
+                        let cells = width(s.name).max(21);
+                        spans.extend(self.hits(s.name, &name, cells, self.fg(role(Role::text))));
+                        spans.extend(self.hits(s.help, &help, width(s.help), self.fg(role(Role::text_dim))));
+                        Line::from(spans)
                     })
                     .collect();
                 self.picker(area, inner, picker, rows);
@@ -722,6 +783,7 @@ impl Ui<'_, '_> {
             }
             Overlay::Connections(picker) => {
                 let inner = self.dialog(area, "Connection");
+                let fuzzy = Fuzzy::new(&picker.search.text);
                 let choices = app.connection_rows(&picker.search.text);
                 if choices.is_empty() {
                     let text = if picker.search.text.is_empty() {
@@ -741,11 +803,17 @@ impl Ui<'_, '_> {
                             Choice::Profile(n) => (n, "AWS profile"),
                         };
                         let conn = app.config.pick(c);
-                        let mut line = Line::from(vec![
-                            self.span(Role::text_faint, format!("{kind:<12} ")),
-                            self.span(Role::text, format!("{:<24} ", clean(name))),
-                            self.span(Role::text_dim, clean(conn.place())),
-                        ]);
+                        let name = clean(name);
+                        let mut spans = vec![self.span(Role::text_faint, format!("{kind:<12} "))];
+                        spans.extend(self.found(
+                            &name,
+                            fuzzy.as_ref(),
+                            width(&name).max(24),
+                            self.fg(Role::text),
+                        ));
+                        spans.push(Span::raw(" "));
+                        spans.push(self.span(Role::text_dim, clean(conn.place())));
+                        let mut line = Line::from(spans);
                         if conn.writable {
                             line.push_span(self.span(Role::warning, " read-write"));
                         }
@@ -930,5 +998,31 @@ impl Ui<'_, '_> {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texts(spans: &[Span<'_>]) -> Vec<String> {
+        spans.iter().map(|s| s.content.to_string()).collect()
+    }
+
+    #[test]
+    fn a_hit_past_the_cut_does_not_light_the_ellipsis() {
+        let hot = Style::new().add_modifier(Modifier::BOLD);
+        let spans = lit("ord…", &[0..2, 3..9], 3, Style::new(), hot);
+        assert_eq!(texts(&spans), ["or", "d…"]);
+        assert_eq!(spans[0].style, hot);
+    }
+
+    #[test]
+    fn a_palette_hit_splits_into_name_and_help() {
+        let fuzzy = Fuzzy::new("ab cd");
+        let (name, help) = palette_hits(fuzzy.as_ref(), "xab", "ycd");
+        assert_eq!((name, help), (vec![Range { start: 1, end: 3 }], vec![Range { start: 1, end: 3 }]));
+        let (name, help) = palette_hits(Fuzzy::new("ab").as_ref(), "ab", "ab");
+        assert_eq!((name, help), (vec![Range { start: 0, end: 2 }], vec![]));
     }
 }
