@@ -137,6 +137,14 @@ pub struct Removal {
 
 /// DeleteObjects takes at most this many keys.
 const DELETE_BATCH: usize = 1000;
+/// A deletion reports progress in about this many steps; batches never go below
+/// `DELETE_MIN`, where round trips would outweigh the finer progress.
+const DELETE_STEPS: usize = 20;
+const DELETE_MIN: usize = 100;
+
+fn delete_batch(total: usize) -> usize {
+    total.div_ceil(DELETE_STEPS).clamp(DELETE_MIN, DELETE_BATCH)
+}
 
 /// Outscale rejects DeleteObjects without a Content-MD5; the SDK sends only a CRC32.
 fn content_md5(request: &mut HttpRequest) {
@@ -426,7 +434,7 @@ impl Store {
             return Err(Failure::new("the connection is read-only"));
         }
         let bucket = &removal.bucket;
-        for batch in removal.keys.chunks(DELETE_BATCH) {
+        for batch in removal.keys.chunks(delete_batch(removal.keys.len())) {
             let ids = batch
                 .iter()
                 .map(|k| ObjectIdentifier::builder().key(k).build().map_err(|e| Failure::new(e.to_string())))
@@ -728,5 +736,13 @@ mod tests {
         let mut request = HttpRequest::new(SdkBody::from("hello"));
         content_md5(&mut request);
         assert_eq!(request.headers().get("content-md5"), Some("XUFAKrxLKna5cZ2REBfFkg=="));
+    }
+
+    #[test]
+    fn delete_batches_grow_with_the_count_within_the_api_limit() {
+        assert_eq!(delete_batch(0), DELETE_MIN);
+        assert_eq!(delete_batch(1212), DELETE_MIN);
+        assert_eq!(delete_batch(4000), 200);
+        assert_eq!(delete_batch(1_000_000), DELETE_BATCH);
     }
 }

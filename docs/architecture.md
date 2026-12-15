@@ -24,7 +24,8 @@ every result comes back as a `Msg`. `ui.rs` draws and decides nothing;
   project file cannot grant it.
 - **A deletion is listed before it is confirmed.** `d` opens the dialog at
   once and `Effect::Survey` fills in the keys below prefixes; `y` sends
-  exactly those keys, in DeleteObjects batches of 1000. Each batch carries a
+  exactly those keys, in DeleteObjects batches sized for about 20 progress
+  steps, between 100 and the API's 1000 keys. Each batch carries a
   Content-MD5 beside the SDK's CRC32: Outscale rejects it without one.
 - **Stale results are dropped by number.** Connections carry an epoch,
   listings and previews a request id.
