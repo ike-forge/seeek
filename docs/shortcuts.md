@@ -12,6 +12,7 @@ twice.
 | `w` `b` `e` `0` `$` | in the preview: by word, to the line's ends | vim |
 | `d` | delete the entry or marks; asks `y`/`n`, defaulting to no; on a read-only connection, says so instead | vim, LazyGit |
 | `i` `I` | statistics of the entry or marks / of the open location | free (IntelliJ's `ctrl-i` arrives as `Tab`); shifted is the stronger variant |
+| `p` | in Info on a bucket: its policy; `Esc` goes back | free; a dialog button, like `y` there |
 | `y` | yank the `s3://` URI; in the log, the line; in the preview, the selection, else the line. Spends marks and range, flashes what it took; a zoomed preview hides the rows, so a URI yank toasts there | vim |
 | `/` | filter the list (fuzzy: `scor nvi` keeps `scoring-nvidia-…`, the matched letters lit), search the pickers, and the preview incrementally | vim |
 | `n` `N` | next / previous match | vim |

@@ -114,10 +114,66 @@ async fn a_preview_carries_the_object_settings() {
 
     let cold = s.head("vault", "cold.txt", 5, 4096).await.unwrap();
     assert!(cold.archived && cold.bytes.is_empty() && cold.restore.is_empty());
+    assert!(cold.tags_failed.is_none());
     assert_eq!((cold.class.as_str(), cold.total), ("GLACIER", 5));
 
     let thawed = s.head("vault", "thawed.txt", 7, 4096).await.unwrap();
     assert!(!thawed.archived && thawed.restore.contains("ongoing-request=\"false\""));
+}
+
+#[tokio::test]
+async fn bucket_settings_read_each_on_its_own() {
+    let s = store();
+    let vault = s.bucket("vault").await;
+    let rows: Vec<String> = vault.rows.iter().map(|(k, v)| format!("{k:<14} {v}")).collect();
+    let key = "arn:aws:kms:us-east-1:123456789012:key/fixture";
+    assert_eq!(
+        rows,
+        [
+            "region         us-east-1".to_owned(),
+            "versioning     enabled".into(),
+            "encryption     aws:kms, bucket key".into(),
+            format!("kms key        {key}"),
+            "object lock    on, GOVERNANCE for 30 days by default".into(),
+            "public access  block public ACLs: on".into(),
+            "               ignore public ACLs: on".into(),
+            "               block public policy: off".into(),
+            "               restrict public buckets: off".into(),
+            "policy         2 statements".into(),
+            "lifecycle      archive logs (enabled, prefix logs/)".into(),
+            "                 to GLACIER after 30 days".into(),
+            "                 expires after 365 days".into(),
+            "               tidy (disabled)".into(),
+            "                 old versions expire after 90 days".into(),
+            "                 aborts uploads after 7 days".into(),
+        ]
+    );
+    assert_eq!(vault.policy.first().map(String::as_str), Some("{"));
+    assert!(vault.policy.iter().any(|l| l.contains(r#""Sid": "PublicRead""#)));
+
+    let docs = s.bucket("docs").await;
+    let values: Vec<&str> = docs.rows.iter().map(|(_, v)| v.as_str()).collect();
+    assert_eq!(values, ["us-east-1", "never enabled", "none", "none", "none", "none", "none"]);
+    assert!(docs.policy.is_empty());
+}
+
+#[tokio::test]
+async fn info_on_a_bucket_shows_its_settings_and_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::new("", dir.path());
+    s.until(|a| a.visible.len() == 4).await;
+    s.keys("Gi");
+    s.until(|a| matches!(&a.overlay, Some(Overlay::Info(i)) if !i.reading)).await;
+    let Some(Overlay::Info(info)) = &s.app.overlay else { panic!() };
+    assert_eq!(info.rows()[0], ("region".into(), "us-east-1".into()));
+    s.keys("p");
+    let Some(Overlay::Info(info)) = &s.app.overlay else { panic!() };
+    assert!(info.policy && info.rows()[0].1 == "{");
+    s.keys("q");
+    let Some(Overlay::Info(info)) = &s.app.overlay else { panic!() };
+    assert!(!info.policy, "q leaves the policy, not the dialog");
+    s.keys("\n");
+    assert!(s.app.overlay.is_none());
 }
 
 #[tokio::test]

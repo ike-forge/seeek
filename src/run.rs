@@ -190,6 +190,15 @@ impl Runtime {
                 self.measure = Some(task.abort_handle());
             }
             Effect::StopMeasure => self.stop_measure(),
+            Effect::Describe { epoch, id, bucket } => {
+                let Some(store) = self.stores.get(&epoch).cloned() else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let bucket = Box::new(store.bucket(&bucket).await);
+                    let _ = tx.send(Msg::Described { id, bucket });
+                });
+            }
             Effect::Profiles { epoch, conn } => {
                 let home = self.home.clone();
                 tokio::spawn(async move {

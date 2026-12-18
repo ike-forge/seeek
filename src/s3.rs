@@ -390,9 +390,10 @@ impl Store {
             .await?;
         let mut head = head_of!(out);
         head.archived = true;
-        // HeadObject carries no tag count.
+        // HeadObject carries no tag count; some servers refuse tags of an archived object too.
         match self.tags(bucket, key).await {
             Ok(tags) => head.tags = tags,
+            Err(e) if e.code == "InvalidObjectState" => {}
             Err(e) => head.tags_failed = Some(e),
         }
         Ok(head)
@@ -408,7 +409,7 @@ impl Store {
     }
 
     /// Sends what `op` builds, again in the bucket's region if it moved.
-    async fn call<T, E, F>(&self, bucket: &str, op: impl Fn(Client) -> F) -> Result<T, Failure>
+    pub(crate) async fn call<T, E, F>(&self, bucket: &str, op: impl Fn(Client) -> F) -> Result<T, Failure>
     where
         F: Future<Output = Result<T, SdkError<E, HttpResponse>>>,
         E: ProvideErrorMetadata + std::error::Error + 'static,

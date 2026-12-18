@@ -914,18 +914,20 @@ impl Ui<'_, '_> {
         let subject = self.level.cut(&info.subject, room);
         self.line(inner, 0, Line::from(self.span(Role::text_dim, format!(" {subject}"))), None);
         let (sign, role) = match info.scan {
+            _ if info.policy => ("", Role::text_dim),
             Scan::Running => (self.level.spinner(self.app.ticks), Role::info),
             Scan::Done => (self.level.glyph(Glyph::Done), Role::success),
             Scan::Failed(_) => (self.level.glyph(Glyph::Failed), Role::error),
         };
-        let state = self.level.cut(&format!("{sign} {}", info.state()), room);
+        let state = self.level.cut(format!("{sign} {}", info.state()).trim_start(), room);
         self.line(inner, 1, Line::from(self.span(role, format!(" {state}"))), None);
         let body = Self::below(inner, 3);
         let rows = info.rows();
         let from = info.scroll.min(rows.len().saturating_sub(usize::from(body.height)));
         for (y, (label, value)) in rows.into_iter().skip(from).take(usize::from(body.height)).enumerate() {
+            let label = if info.policy { String::new() } else { format!("{label:<15}") };
             let line = Line::from(vec![
-                self.span(Role::text_dim, format!(" {label:<15}")),
+                self.span(Role::text_dim, format!(" {label}")),
                 self.span(Role::text, value),
             ]);
             self.line(body, y as u16, line, None);

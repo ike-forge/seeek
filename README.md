@@ -38,6 +38,9 @@ seeek --config=./minio.toml
   bucket or the marked entries; `I` for the open location. It lists everything
   below, a request per 1000 keys, shows totals as they grow beside a spinner and
   stops when closed. Old versions and unfinished multipart uploads are not counted.
+  On a bucket it first lists its region, versioning, default encryption, object
+  lock, public access block, policy and lifecycle rules; `p` shows the policy.
+  A setting the credentials may not read says so in its row.
 - **Preview**: Markdown, HTML, JSON, CSV and TSV rendered, source code
   highlighted, gzip looked into, a hex dump for the rest. `[` and `]` switch
   between Preview, Raw and Info. Info has the type, storage class and restore
