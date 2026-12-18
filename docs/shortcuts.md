@@ -7,7 +7,8 @@ twice.
 |---|---|---|
 | `j` `k` `g` `G` `ctrl-d` `ctrl-u`, arrows, `Home` `End` `PageUp` `PageDown` | move | vim |
 | `h` `Backspace` / `l` `Enter` | parent / open; in the preview, left / right | yazi, vim; only a text object is entered |
-| `w`, `ctrl-e` | download | vim's write; `ctrl-e` is LazyDB's export |
+| `w` | download | vim's write |
+| `e`, `ctrl-e` | open the text object in the editor; a change uploads on `y` | LazyGit's edit; `ctrl-e` where the preview takes `e` |
 | `Space`, `v` `V` | mark, visual range; in the preview, select characters, lines | yazi, vim |
 | `w` `b` `e` `0` `$` | in the preview: by word, to the line's ends | vim |
 | `d` | delete the entry or marks; asks `y`/`n`, defaulting to no; on a read-only connection, says so instead | vim, LazyGit |
@@ -37,8 +38,9 @@ twice.
   `h` `l` walk it. The preview takes focus only on text; focused, it takes two
   columns and the list moves into the parent's.
 - In the focused preview `h` leaves only from column 0, `Esc` from anywhere
-  (after the selection and the search), and `w` is a word motion: download is
-  `ctrl-e` there.
+  (after the selection and the search), and `w` and `e` are word motions: the
+  editor is `ctrl-e` there, and download needs the list. `ctrl-s`, the obvious
+  chord for it, is flow control.
 - `j` `k` move by wrapped row, so a minified line stays reachable.
 - A `y` without selection takes the line; there are no operators or counts.
 - `[` `]` `J` `K` act on the preview from the list, as in yazi: it always shows
@@ -48,7 +50,7 @@ twice.
 
 ## Deliberately unbound
 
-- `a`, `e`, `R`: seeek writes nothing to S3 but deletions.
+- `a`, `R`: seeek creates and renames nothing; it writes only deletions and edits.
 - `u`: a deletion cannot be undone.
 - `:`: there are no commands.
 - `x`: the palette already lists every action.
@@ -56,6 +58,6 @@ twice.
 
 ## Budget
 
-- Letters free: `a c f m o p t u x`; `b e` only outside the preview
+- Letters free: `a c f m o p t u x`; `b` only outside the preview
 - Shifted free: `A B E H M O P Q R T U X Y Z`
 - Chords free: `f l n o r v x y`; `ctrl-u` and `ctrl-w` edit inside text input

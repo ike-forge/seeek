@@ -33,6 +33,7 @@ pub enum Action {
     HalfDown,
     HalfUp,
     Download,
+    Edit,
     Delete,
     Info,
     InfoHere,
@@ -110,10 +111,18 @@ pub const SPECS: &[Spec] = &[
     spec(
         Action::Download,
         "download",
-        &["w", "ctrl-e"],
+        &["w"],
         "download",
         "Objects",
         "save, write, export the object, prefix or marked entries to disk",
+    ),
+    spec(
+        Action::Edit,
+        "edit",
+        &["e", "ctrl-e"],
+        "edit",
+        "Objects",
+        "open the text object in your editor; asks before uploading a change",
     ),
     spec(
         Action::Delete,
@@ -409,6 +418,8 @@ mod tests {
         assert_eq!(m.action(Key::Char('s'), false), Some(Action::Sort));
         assert_eq!(m.action(Key::Char('y'), false), Some(Action::Yank));
         assert_eq!(m.action(Key::Char('w'), true), Some(Action::WordNext));
-        assert_eq!(m.label_in(Action::Download, true), "ctrl-e");
+        assert_eq!(m.label_in(Action::Download, true), "");
+        assert_eq!(m.label_in(Action::Edit, false), "e");
+        assert_eq!(m.label_in(Action::Edit, true), "ctrl-e");
     }
 }

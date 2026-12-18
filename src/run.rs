@@ -1,9 +1,11 @@
 //! Interprets effects and drives the terminal.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::io::{Stdout, stdout};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -20,13 +22,13 @@ use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
 
-use crate::app::{App, Boot, Effect, FRAME_MS, Mouse, Msg, Scan, Tone, start};
+use crate::app::{App, Boot, Edited, Effect, FRAME_MS, Mouse, Msg, Opened, Scan, Tone, start};
 use crate::clipboard;
 use crate::config::save_theme;
 use crate::keys::Key;
 use crate::location::expand;
 use crate::preview;
-use crate::s3::{Plan, Store, profiles};
+use crate::s3::{Failure, Plan, Store, profiles};
 
 const HOVER: Duration = Duration::from_millis(120);
 const FLASH: Duration = Duration::from_millis(480);
@@ -36,6 +38,16 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const VERSIONS: usize = 8;
 /// Progress is worth a frame this often, not once per chunk.
 const PROGRESS: u64 = 256 * 1024;
+/// How long the input thread waits for an event before it checks the gate.
+const POLL: Duration = Duration::from_millis(50);
+
+/// A file for the editor, in a directory of its own.
+struct Editing {
+    store: Arc<Store>,
+    dir: tempfile::TempDir,
+    path: PathBuf,
+    task: Option<AbortHandle>,
+}
 
 pub struct Runtime {
     tx: UnboundedSender<Msg>,
@@ -46,6 +58,9 @@ pub struct Runtime {
     preview: Option<AbortHandle>,
     measure: Option<AbortHandle>,
     find: Option<AbortHandle>,
+    edits: HashMap<u64, Editing>,
+    /// The job and editor command waiting for the terminal.
+    editor: Option<(u64, String)>,
     home: Option<PathBuf>,
     cwd: PathBuf,
 }
@@ -61,9 +76,26 @@ impl Runtime {
             preview: None,
             measure: None,
             find: None,
+            edits: HashMap::new(),
+            editor: None,
             home,
             cwd,
         }
+    }
+
+    /// An [`Effect::Edit`] waiting for the terminal, which [`Self::edit`] then needs.
+    pub fn take_editor(&mut self) -> Option<(u64, String)> {
+        self.editor.take()
+    }
+
+    /// Runs the editor on the job's file and reports how it left it. Blocks;
+    /// the caller hands it the terminal.
+    pub fn edit(&self, job: u64, editor: &str) -> Msg {
+        let result = match self.edits.get(&job) {
+            Some(e) => edit(&e.path, &editor_command(editor)),
+            None => Err(Failure::new("the file to edit is gone")),
+        };
+        Msg::Edited { job, result }
     }
 
     pub fn run(&mut self, effect: Effect) {
@@ -252,6 +284,64 @@ impl Runtime {
                     let _ = tx.send(Msg::Versions(result));
                 });
             }
+            Effect::Fetch { job, epoch, bucket, key, name, writable } => {
+                let Some(store) = self.stores.get(&epoch).cloned() else {
+                    return;
+                };
+                let dir = match tempfile::Builder::new().prefix("seeek-").tempdir() {
+                    Ok(dir) => dir,
+                    Err(e) => {
+                        let e = Failure::new(format!("cannot make a temporary directory: {e}"));
+                        let _ = tx.send(Msg::Fetched { job, result: Err(e) });
+                        return;
+                    }
+                };
+                let path = dir.path().join(name);
+                let (fetcher, into) = (store.clone(), path.clone());
+                let task = tokio::spawn(async move {
+                    let mut pending = 0;
+                    let result = fetcher
+                        .fetch(&bucket, &key, &into, |bytes| {
+                            pending += bytes;
+                            if pending >= PROGRESS {
+                                let _ = tx.send(Msg::Progress { job, bytes: std::mem::take(&mut pending) });
+                            }
+                        })
+                        .await;
+                    let _ = tx.send(Msg::Progress { job, bytes: pending });
+                    // A read-only connection gets a read-only file, so the editor says so on writing.
+                    let result = result.and_then(|etag| {
+                        if !writable {
+                            read_only(&into)?;
+                        }
+                        Ok(Opened { path: into, etag })
+                    });
+                    let _ = tx.send(Msg::Fetched { job, result });
+                });
+                self.edits.insert(job, Editing { store, dir, path, task: Some(task.abort_handle()) });
+            }
+            Effect::Edit { job, editor } => self.editor = Some((job, editor)),
+            Effect::Upload { job, bucket, key, etag } => {
+                let Some(editing) = self.edits.get_mut(&job) else {
+                    return;
+                };
+                let (store, path) = (editing.store.clone(), editing.path.clone());
+                let task = tokio::spawn(async move {
+                    let result = store.upload(&bucket, &key, &path, &etag).await;
+                    let _ = tx.send(Msg::Uploaded { job, result });
+                });
+                editing.task = Some(task.abort_handle());
+            }
+            Effect::Release { job, keep } => {
+                if let Some(editing) = self.edits.remove(&job) {
+                    if let Some(task) = editing.task {
+                        task.abort();
+                    }
+                    if keep {
+                        let _ = editing.dir.keep();
+                    }
+                }
+            }
             Effect::Yank(text) => {
                 let _ = execute!(stdout(), CopyToClipboard::to_clipboard_from(&text));
                 clipboard::hand_off(&text);
@@ -321,6 +411,81 @@ async fn download(
         })
         .await;
     let _ = tx.send(Msg::JobDone { job });
+}
+
+fn read_only(path: &Path) -> Result<(), Failure> {
+    let failed = |e: std::io::Error| Failure::new(format!("{}: {e}", path.display()));
+    let mut permissions = std::fs::metadata(path).map_err(failed)?.permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(path, permissions).map_err(failed)
+}
+
+/// `editor`, else VISUAL, then EDITOR, then vi.
+fn editor_command(editor: &str) -> String {
+    let set = |v: String| Some(v).filter(|v| !v.trim().is_empty());
+    set(editor.to_owned())
+        .or_else(|| std::env::var("VISUAL").ok().and_then(set))
+        .or_else(|| std::env::var("EDITOR").ok().and_then(set))
+        .unwrap_or_else(|| "vi".into())
+}
+
+fn edit(path: &Path, editor: &str) -> Result<Edited, Failure> {
+    let before = digest(path)?;
+    // As git runs it, so the value may carry arguments and quotes.
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("{editor} \"$@\""))
+        .arg(editor)
+        .arg(path)
+        .status()
+        .map_err(|e| Failure::new(format!("cannot start the editor: {e}")))?;
+    let changed = digest(path)? != before;
+    let bytes = std::fs::metadata(path).map_or(0, |m| m.len());
+    let failed = match status.code() {
+        Some(0) => None,
+        Some(127) => Some(format!("editor not found: {editor}; set editor, VISUAL or EDITOR")),
+        Some(n) => Some(format!("{editor} exited with status {n}")),
+        None => Some(format!("{editor} was stopped by a signal")),
+    };
+    Ok(Edited { changed, bytes, failed })
+}
+
+fn digest(path: &Path) -> Result<[u8; 16], Failure> {
+    use md5::{Digest, Md5};
+    let failed = |e: std::io::Error| Failure::new(format!("{}: {e}", path.display()));
+    let mut file = std::fs::File::open(path).map_err(failed)?;
+    let mut hasher = Md5::new();
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        match file.read(&mut buffer).map_err(failed)? {
+            0 => return Ok(hasher.finalize().into()),
+            n => hasher.update(&buffer[..n]),
+        }
+    }
+}
+
+/// Keeps the input thread off the terminal while another program has it.
+#[derive(Default)]
+struct Gate {
+    paused: AtomicBool,
+    /// Held while the thread polls or reads.
+    reading: Mutex<()>,
+}
+
+impl Gate {
+    /// Returns once the thread has stopped reading.
+    fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+        drop(self.reading.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+    }
+
+    fn paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
 }
 
 /// Directories that extend what was typed, spelled the way it was typed.
@@ -442,9 +607,26 @@ pub async fn run(mut boot: Boot, home: Option<PathBuf>, cwd: PathBuf) -> Result<
 
     let (tx, rx) = unbounded_channel();
     let input = tx.clone();
+    let gate = Arc::new(Gate::default());
+    let reader = gate.clone();
     std::thread::spawn(move || {
         let mut clicks = Clicks::default();
-        while let Ok(event) = event::read() {
+        loop {
+            if reader.paused() {
+                std::thread::sleep(POLL);
+                continue;
+            }
+            let held = reader.reading.lock().unwrap_or_else(PoisonError::into_inner);
+            if reader.paused() {
+                continue;
+            }
+            let event = match event::poll(POLL) {
+                Ok(false) => continue,
+                Ok(true) => event::read(),
+                Err(e) => Err(e),
+            };
+            drop(held);
+            let Ok(event) = event else { break };
             if let Some(msg) = clicks.message(event)
                 && input.send(msg).is_err()
             {
@@ -455,10 +637,37 @@ pub async fn run(mut boot: Boot, home: Option<PathBuf>, cwd: PathBuf) -> Result<
     let (app, effects) = start(boot);
     let mut runtime = Runtime::new(tx, home, cwd);
     effects.into_iter().for_each(|e| runtime.run(e));
-    let done = drive(app, &mut runtime, rx, &mut terminal).await;
+    let screen = Handover { gate: &gate, mouse };
+    let done = drive(app, &mut runtime, rx, &mut terminal, &screen).await;
     // Dropped transfers remove their temporary files.
     runtime.run(Effect::Cancel);
     done
+}
+
+/// What it takes to give the terminal to another program and back.
+struct Handover<'a> {
+    gate: &'a Gate,
+    mouse: bool,
+}
+
+impl Handover<'_> {
+    fn run<T>(
+        &self,
+        terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+        program: impl FnOnce() -> T,
+    ) -> Result<T> {
+        self.gate.pause();
+        restore();
+        let out = program();
+        enable_raw_mode()?;
+        execute!(stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+        if self.mouse {
+            execute!(stdout(), EnableMouseCapture)?;
+        }
+        terminal.clear()?;
+        self.gate.resume();
+        Ok(out)
+    }
 }
 
 async fn drive(
@@ -466,12 +675,23 @@ async fn drive(
     runtime: &mut Runtime,
     mut rx: UnboundedReceiver<Msg>,
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    screen: &Handover<'_>,
 ) -> Result<()> {
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut frames = tokio::time::interval(Duration::from_millis(FRAME_MS));
     frames.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     while !app.quit {
+        if let Some((job, editor)) = runtime.take_editor() {
+            let msg = screen.run(terminal, || runtime.edit(job, &editor))?;
+            let size = terminal.size()?;
+            for msg in [Msg::Resize(size.width, size.height), msg] {
+                for effect in app.update(msg) {
+                    runtime.run(effect);
+                }
+            }
+            continue;
+        }
         terminal.draw(|frame| crate::ui::draw(&app, frame))?;
         let first = tokio::select! {
             msg = rx.recv() => msg,
