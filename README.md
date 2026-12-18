@@ -63,6 +63,12 @@ seeek --config=./minio.toml
   `l` focuses it: a vim-like cursor (`h j k l w b e 0 $ g G`), `v` and `V` to
   select, `y` to copy, `/` to search as you type. It copies the text as shown:
   tabs are four spaces.
+- **Bookmarks** (`m`): keep the entry under the cursor, object or folder, with
+  an icon of its own. `ctrl-o` and `Tab` (`ctrl-i`) walk them back and forth,
+  wrapping, the cursor on the entry and its preview shown: with two bookmarks
+  `ctrl-o` flips between `a/report.csv` and `b/report.csv`. Off a bookmark,
+  `ctrl-o` returns to the last one reached. They are kept per connection and
+  lost on quit.
 - **Delete** (`d`): the object, the prefix with everything below it, or the
   marked entries; never a bucket. It lists what would go, asks with the count
   and size, and deletes only on `y`. Connections are `read-only` unless

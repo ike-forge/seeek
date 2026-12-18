@@ -48,6 +48,7 @@ enum Glyph {
     Done,
     Failed,
     Warning,
+    Bookmark,
 }
 
 impl Level {
@@ -75,6 +76,7 @@ impl Level {
             Glyph::Done => ("✓", "✓", "+"),
             Glyph::Failed => ("✗", "✗", "!"),
             Glyph::Warning => ("\u{f071}", "⚠", "!"),
+            Glyph::Bookmark => ("\u{f02e}", "◆", "*"),
         };
         match self {
             Self::Nerd => nerd,
@@ -322,8 +324,21 @@ impl Ui<'_, '_> {
         self.line(area, 0, line, None);
     }
 
-    fn row(&self, entry: &Entry, cells: usize, detail: bool, fuzzy: Option<&Fuzzy>) -> Line<'static> {
+    fn row(
+        &self,
+        bucket: &str,
+        entry: &Entry,
+        cells: usize,
+        detail: bool,
+        fuzzy: Option<&Fuzzy>,
+    ) -> Line<'static> {
         let (glyph, role) = icon(entry);
+        // In the shortcut colour, so it differs from a mark's band and from every kind's icon.
+        let (glyph, badge) = if self.app.bookmarked(bucket, entry) {
+            (Glyph::Bookmark, Role::shortcut)
+        } else {
+            (glyph, role)
+        };
         let mut name = entry.name.clone();
         if entry.kind == Kind::Bucket {
             name.push('/');
@@ -337,7 +352,7 @@ impl Ui<'_, '_> {
             true => format!(" {bytes:>6}"),
         };
         let room = cells.saturating_sub(width(&info) + 2);
-        let mut spans = vec![self.span(role, format!("{} ", self.level.glyph(glyph)))];
+        let mut spans = vec![self.span(badge, format!("{} ", self.level.glyph(glyph)))];
         spans.extend(self.found(&name, fuzzy, room, self.fg(role)));
         spans.push(self.span(Role::text_faint, info));
         Line::from(spans)
@@ -365,7 +380,13 @@ impl Ui<'_, '_> {
         for (y, entry) in entries.iter().enumerate().skip(offset).take(rows) {
             let here = Some(y) == at;
             let mark = if here { self.level.glyph(Glyph::Cursor) } else { " " };
-            let mut line = self.row(entry, usize::from(inner.width).saturating_sub(1), false, fuzzy.as_ref());
+            let mut line = self.row(
+                &app.at.bucket,
+                entry,
+                usize::from(inner.width).saturating_sub(1),
+                false,
+                fuzzy.as_ref(),
+            );
             line.spans.insert(0, self.span(Role::text_dim, mark));
             let wash = here.then(|| self.theme.wash(Role::marked_bg));
             self.line(inner, (y - offset) as u16, line, wash);
@@ -412,7 +433,7 @@ impl Ui<'_, '_> {
             };
             let cursor = row == app.cursor;
             let marked = app.marks.contains(&entry.key) || app.ranged(row);
-            let mut line = self.row(entry, cells, true, fuzzy.as_ref());
+            let mut line = self.row(&app.at.bucket, entry, cells, true, fuzzy.as_ref());
             let bar = if cursor { self.level.glyph(Glyph::Cursor) } else { " " };
             line.spans.insert(0, self.span(Role::border_focused, if focused { bar } else { " " }));
             let lit =
@@ -635,7 +656,7 @@ impl Ui<'_, '_> {
             return;
         }
         for (y, entry) in listing.entries.iter().take(usize::from(area.height)).enumerate() {
-            let line = self.row(entry, usize::from(area.width), true, None);
+            let line = self.row(&at.bucket, entry, usize::from(area.width), true, None);
             self.line(area, y as u16, line, None);
         }
     }

@@ -990,3 +990,57 @@ fn prefixes_and_anonymous_connections_get_no_presigned_url() {
     let fx = keys(&mut a, "s");
     assert!(!fx.iter().any(|e| matches!(e, Effect::Presign { .. })));
 }
+
+fn go_to(a: &mut App, uri: &str, entries: &[Entry]) {
+    a.act(Action::Goto);
+    for _ in 0..40 {
+        a.update(Msg::Key(Key::Backspace));
+    }
+    for c in uri.chars() {
+        a.update(Msg::Key(Key::Char(c)));
+    }
+    let fx = a.update(Msg::Key(Key::Enter));
+    let fx = answer(a, fx, entries);
+    run(a, fx);
+}
+
+#[test]
+fn bookmarks_flip_between_files_in_two_folders() {
+    let p = [entry(Kind::Object, "p/a.csv", 1), entry(Kind::Object, "p/b.csv", 1)];
+    let q = [entry(Kind::Object, "q/a.csv", 1), entry(Kind::Object, "q/b.csv", 1)];
+    let (mut a, fx) = boot(&[], (120, 30), Depth::True);
+    let fx = answer(&mut a, fx, &p);
+    run(&mut a, fx);
+    keys(&mut a, "jm");
+    go_to(&mut a, "s3://b/q/", &q);
+    keys(&mut a, "m");
+    assert!(frame(&a).contains("bookmark 2/2: s3://b/q/a.csv"), "{}", frame(&a));
+    keys(&mut a, "/b\n");
+    assert_eq!(names(&a), ["q/b.csv"]);
+
+    let at = |a: &App| (a.at.uri(), a.entry().unwrap().key.clone());
+    // Off a bookmark, back to the last one reached; the filter would hide it.
+    a.update(Msg::Key(Key::Ctrl('o')));
+    assert_eq!(at(&a), ("s3://b/q/".into(), "q/a.csv".into()));
+    assert_eq!(a.filter.text, "");
+    a.update(Msg::Key(Key::Ctrl('o')));
+    assert_eq!(at(&a), ("s3://b/p/".into(), "p/b.csv".into()));
+    keys(&mut a, "\t");
+    assert_eq!(at(&a), ("s3://b/q/".into(), "q/a.csv".into()));
+    keys(&mut a, "\t");
+    assert_eq!(at(&a), ("s3://b/p/".into(), "p/b.csv".into()));
+
+    keys(&mut a, "m\t");
+    assert_eq!(at(&a), ("s3://b/q/".into(), "q/a.csv".into()));
+    keys(&mut a, "m");
+    a.update(Msg::Key(Key::Ctrl('o')));
+    assert!(frame(&a).contains("no bookmarks"), "{}", frame(&a));
+}
+
+#[test]
+fn a_bookmark_has_its_own_icon() {
+    let mut a = sized(&[("glyphs", "ascii")], (120, 30), Depth::True);
+    keys(&mut a, "m");
+    let row = frame(&a).lines().find(|l| l.contains("dir/")).unwrap().to_owned();
+    assert!(row.contains("* dir/"), "{row}");
+}
