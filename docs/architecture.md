@@ -10,6 +10,7 @@ every result comes back as a `Msg`. `ui.rs` draws and decides nothing;
 | `config.rs` | layers, diagnostics, which credentials win |
 | `keys.rs` | the one key table |
 | `s3.rs` | AWS SDK: listing, ranged reads, download plans, downloads |
+| `bookmark.rs` | bookmarks per connection, and where each is listed |
 | `bucket.rs` | a bucket's settings as Info rows |
 | `location.rs` | URIs, and the mapping of keys to local paths |
 | `preview.rs` | bytes to styled lines |
@@ -45,6 +46,9 @@ every result comes back as a `Msg`. `ui.rs` draws and decides nothing;
   after the results are left and is kept for `F` at the same place. Whatever
   ends it short (the limit, `ctrl-k`, an error) stays in the list's title and
   the status line: results that look complete must be.
+- **Bookmarks live in memory**: nothing is written, so they end with the
+  process. A bookmark is a row, not a location: a jump opens the listing that
+  shows it with the cursor on it, so a folder's bookmark lands beside it.
 - **Previews are bounded and debounced**: `preview_bytes` from the start of the
   object, 120 ms after the cursor rests.
   Its headers fill the Info tab; tags cost a GetObjectTagging only when the

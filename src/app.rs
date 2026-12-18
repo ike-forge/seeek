@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use ratatui::layout::Rect;
 
+use crate::bookmark::{Bookmark, Bookmarks};
 use crate::bucket::{self, Bucket};
 use crate::config::{Choice, Config, Connection, Credentials};
 use crate::fuzzy::Fuzzy;
@@ -673,6 +674,7 @@ pub struct App {
     /// The list shows `find` in place of the listing of `at`.
     pub finding: bool,
     pub marks: BTreeSet<String>,
+    pub bookmarks: Bookmarks,
     pub anchor: Option<usize>,
     pub sort: Sort,
     pub reverse: bool,
@@ -752,6 +754,7 @@ pub fn start(boot: Boot) -> (App, Vec<Effect>) {
         find: None,
         finding: false,
         marks: BTreeSet::new(),
+        bookmarks: Bookmarks::default(),
         anchor: None,
         focus: Focus::Objects,
         preview: None,
@@ -779,6 +782,7 @@ pub fn start(boot: Boot) -> (App, Vec<Effect>) {
         home,
         cwd,
     };
+    app.bookmarks.select(app.conn.label());
     let mut fx = vec![];
     if app.choosing {
         fx.push(Effect::Profiles { epoch: 1, conn });
@@ -1114,6 +1118,61 @@ impl App {
         }
         self.arrange(Some(&view.cursor));
         self.hovered(fx);
+    }
+
+    /// What `m` would keep of an entry of the open listing.
+    pub fn bookmark_of(&self, entry: &Entry) -> Bookmark {
+        match entry.kind {
+            Kind::Bucket => Bookmark { bucket: entry.key.clone(), key: String::new() },
+            _ => Bookmark { bucket: self.at.bucket.clone(), key: entry.key.clone() },
+        }
+    }
+
+    /// Of an entry listed in `bucket`.
+    pub fn bookmarked(&self, bucket: &str, entry: &Entry) -> bool {
+        match entry.kind {
+            Kind::Bucket => self.bookmarks.index(&entry.key, ""),
+            _ => self.bookmarks.index(bucket, &entry.key),
+        }
+        .is_some()
+    }
+
+    fn bookmark(&mut self) {
+        let Some(mark) = self.entry().map(|e| self.bookmark_of(e)) else {
+            return;
+        };
+        let uri = mark.uri();
+        if self.bookmarks.toggle(mark) {
+            let n = self.bookmarks.len();
+            self.say(Tone::Info, format!("bookmark {n}/{n}: {uri}"));
+        } else {
+            self.say(Tone::Info, format!("bookmark removed: {uri}"));
+        }
+    }
+
+    /// Opens the listing that shows `mark`, the cursor on it. A filter that
+    /// would hide it is dropped.
+    fn jump(&mut self, mark: &Bookmark, fx: &mut Vec<Effect>) {
+        let (at, key) = mark.place();
+        let name = text::clean(mark.name());
+        let hides = |filter: &str| Fuzzy::new(filter).is_some_and(|f| f.find(&name).is_none());
+        if at == self.at && !self.finding {
+            self.focus_objects(fx);
+            self.anchor = None;
+            if hides(&self.filter.text) {
+                self.filter = Input::default();
+                self.filtering = false;
+            }
+            self.arrange(Some(key));
+            self.hovered(fx);
+            return;
+        }
+        let view = self.views.entry(at.clone()).or_default();
+        view.cursor = key.to_owned();
+        if hides(&view.filter) {
+            view.filter.clear();
+        }
+        self.go(at, fx);
     }
 
     fn go(&mut self, at: Location, fx: &mut Vec<Effect>) {
@@ -1469,6 +1528,7 @@ impl App {
         self.choosing = false;
         self.epoch += 1;
         self.conn = conn.clone();
+        self.bookmarks.select(conn.label());
         self.listings.clear();
         self.views.clear();
         self.cache.clear();
@@ -1553,6 +1613,18 @@ impl App {
                     }
                     None => Some(self.cursor),
                 };
+            }
+            Action::Bookmark => self.bookmark(),
+            Action::PrevBookmark | Action::NextBookmark => {
+                let here = self.entry().map(|e| self.bookmark_of(e));
+                let from = here.and_then(|b| self.bookmarks.index(&b.bucket, &b.key));
+                if let Some((i, to)) = self.bookmarks.step(from, action == Action::NextBookmark) {
+                    self.jump(&to, fx);
+                    self.say(
+                        Tone::Info,
+                        format!("bookmark {}/{}: {}", i + 1, self.bookmarks.len(), to.uri()),
+                    );
+                }
             }
             // Handled by the focused preview, and unavailable elsewhere.
             Action::WordNext | Action::WordBack | Action::WordEnd | Action::LineStart | Action::LineEnd => {}
@@ -1876,6 +1948,10 @@ impl App {
                 Some("buckets are not deleted")
             }
             Action::Mark if !objects => Some("leave the preview first: press esc"),
+            Action::Bookmark if self.entry().is_none() => Some("nothing to bookmark"),
+            Action::PrevBookmark | Action::NextBookmark if self.bookmarks.is_empty() => {
+                Some("no bookmarks: m keeps the entry under the cursor")
+            }
             Action::WordNext | Action::WordBack | Action::WordEnd | Action::LineStart | Action::LineEnd
                 if objects =>
             {
@@ -2540,7 +2616,7 @@ impl App {
             if self.entry().is_some_and(|e| e.kind != Kind::Object) || !self.marks.is_empty() {
                 actions.push(Action::Info);
             }
-            actions.extend([Action::Mark, Action::Visual]);
+            actions.extend([Action::Mark, Action::Visual, Action::Bookmark]);
             actions.push(Action::Sort);
             if self.preview.is_some() {
                 actions.push(Action::NextTab);
@@ -2548,6 +2624,9 @@ impl App {
         }
         if self.focus == Focus::Objects && !self.at.is_root() && !self.finding {
             actions.push(Action::Find);
+        }
+        if self.bookmarks.len() > 1 {
+            actions.push(Action::PrevBookmark);
         }
         if !self.jobs.is_empty() || self.deleting.is_some() || self.scanning() {
             actions.insert(0, Action::Cancel);

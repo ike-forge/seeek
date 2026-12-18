@@ -1,4 +1,5 @@
 pub mod app;
+pub mod bookmark;
 pub mod bucket;
 pub mod clipboard;
 pub mod config;

@@ -10,6 +10,8 @@ twice.
 | `w`, `ctrl-e` | download | vim's write; `ctrl-e` is LazyDB's export |
 | `Space`, `v` `V` | mark, visual range; in the preview, select characters, lines | yazi, vim |
 | `w` `b` `e` `0` `$` | in the preview: by word, to the line's ends | vim |
+| `m` | bookmark the entry, or drop its bookmark; the icon turns to a bookmark in the shortcut colour, apart from marks' band | vim's mark, without a register: there are at most a handful |
+| `ctrl-o` `Tab` | previous / next bookmark, wrapping; `ctrl-o` off a bookmark returns to the last one reached | vim's jumplist; terminals send `ctrl-i` as `Tab` |
 | `d` | delete the entry or marks; asks `y`/`n`, defaulting to no; on a read-only connection, says so instead | vim, LazyGit |
 | `i` `I` | statistics of the entry or marks / of the open location | free (IntelliJ's `ctrl-i` arrives as `Tab`); shifted is the stronger variant |
 | `p` | in Info on a bucket: its policy; `Esc` goes back | free; a dialog button, like `y` there |
@@ -33,8 +35,8 @@ twice.
 
 ## Deviations
 
-- No panel numbers and no `Tab`: the columns are one path, left to right, and
-  `h` `l` walk it. The preview takes focus only on text; focused, it takes two
+- No panel numbers, and `Tab` does not switch panels: the columns are one
+  path, left to right, and `h` `l` walk it. The preview takes focus only on text; focused, it takes two
   columns and the list moves into the parent's.
 - In the focused preview `h` leaves only from column 0, `Esc` from anywhere
   (after the selection and the search), and `w` is a word motion: download is
@@ -56,6 +58,7 @@ twice.
 
 ## Budget
 
-- Letters free: `a c f m o p t u x`; `b e` only outside the preview
+- Letters free: `a c f o p t u x`; `b e` only outside the preview
 - Shifted free: `A B E H M O P Q R T U X Y Z`
-- Chords free: `f l n o r v x y`; `ctrl-u` and `ctrl-w` edit inside text input
+- `Tab` free only inside text input, where it completes
+- Chords free: `f l n r v x y`; `ctrl-u` and `ctrl-w` edit inside text input
