@@ -138,6 +138,13 @@ pub const SETTINGS: &[Setting] = &[
         App,
         "entries loaded up front; scrolling to the end loads more",
     ),
+    set(
+        "find_limit",
+        int(1000, 10_000_000),
+        "100000",
+        App,
+        "rows F keeps; the search stops there and says so",
+    ),
     set("sort", Choice(&["name", "size", "modified"]), "name", App, "name, size or modified"),
     set("reverse", Bool, "false", App, "reverse the sort"),
     set("wrap", Bool, "true", App, "wrap long preview lines"),

@@ -193,6 +193,95 @@ impl Info {
     }
 }
 
+/// Why a search holds less than everything below its location.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cut {
+    /// `find_limit` rows were kept and more were listed.
+    Limit(usize),
+    Stopped,
+}
+
+/// Every folder and object below `at`, one row each, named relative to it.
+#[derive(Debug, Clone)]
+pub struct Find {
+    id: u64,
+    pub at: Location,
+    pub listing: Listing,
+    folders: BTreeSet<String>,
+    pub scan: Scan,
+    pub cut: Option<Cut>,
+    /// The cursor and query the results were left with.
+    view: View,
+}
+
+impl Find {
+    fn new(id: u64, at: Location, view: View) -> Self {
+        let listing = Listing { loaded: true, ..Listing::default() };
+        Self { id, at, listing, folders: BTreeSet::new(), scan: Scan::Running, cut: None, view }
+    }
+
+    pub fn running(&self) -> bool {
+        matches!(self.scan, Scan::Running)
+    }
+
+    /// Adds the object and the folders on its path not seen yet; false, once
+    /// `limit` rows are kept, when one more is due.
+    fn add(&mut self, object: Entry, limit: usize) -> bool {
+        let Some(rel) = object.key.strip_prefix(&self.at.prefix) else {
+            return true;
+        };
+        for (i, _) in rel.match_indices('/') {
+            let key = format!("{}{}", self.at.prefix, &rel[..=i]);
+            if self.folders.contains(&key) {
+                continue;
+            }
+            if self.listing.entries.len() >= limit {
+                return false;
+            }
+            self.listing.entries.push(Entry {
+                kind: Kind::Prefix,
+                key: key.clone(),
+                name: text::clean(&rel[..=i]),
+                size: 0,
+                modified: None,
+                class: String::new(),
+                etag: String::new(),
+            });
+            self.folders.insert(key);
+        }
+        // A directory marker is its folder's row.
+        if object.key.ends_with('/') {
+            return true;
+        }
+        if self.listing.entries.len() >= limit {
+            return false;
+        }
+        self.listing.entries.push(object);
+        true
+    }
+
+    /// What the rows leave out, while it matters.
+    pub fn gap(&self) -> Option<String> {
+        match (self.cut, &self.scan) {
+            (Some(Cut::Limit(n)), _) => {
+                Some(format!("search cut at {} rows (find_limit); more lie below", text::grouped(n as u64)))
+            }
+            (Some(Cut::Stopped), _) => Some("search stopped; more may lie below".into()),
+            (None, Scan::Failed(e)) => Some(format!("search incomplete: {}", e.message)),
+            _ => None,
+        }
+    }
+}
+
+/// The column left of the list.
+pub struct Column<'a> {
+    pub title: &'static str,
+    pub rows: Vec<&'a Entry>,
+    pub filter: &'a str,
+    /// The key of the row that leads to the list.
+    pub here: Option<&'a str>,
+}
+
 /// Opens for choosing; `/` starts a search, as in the panels.
 #[derive(Debug, Clone, Default)]
 pub struct Picker {
@@ -354,6 +443,7 @@ pub const CONFLICT: [&str; 3] = ["cancel", "skip existing", "overwrite"];
 pub enum Tone {
     Info,
     Success,
+    Warning,
     Error,
 }
 
@@ -429,6 +519,11 @@ pub enum Msg {
     Measured {
         id: u64,
         stats: Box<Stats>,
+        scan: Scan,
+    },
+    Found {
+        id: u64,
+        entries: Vec<Entry>,
         scan: Scan,
     },
     Described {
@@ -518,6 +613,13 @@ pub enum Effect {
         id: u64,
         bucket: String,
     },
+    /// Replaces the running one.
+    Find {
+        epoch: u64,
+        id: u64,
+        at: Location,
+    },
+    StopFind,
     Profiles {
         epoch: u64,
         conn: Connection,
@@ -566,6 +668,10 @@ pub struct App {
     pub offset: usize,
     pub filter: Input,
     pub filtering: bool,
+    /// Kept after the results are left, for `F` at the same place.
+    pub find: Option<Find>,
+    /// The list shows `find` in place of the listing of `at`.
+    pub finding: bool,
     pub marks: BTreeSet<String>,
     pub anchor: Option<usize>,
     pub sort: Sort,
@@ -643,6 +749,8 @@ pub fn start(boot: Boot) -> (App, Vec<Effect>) {
         offset: 0,
         filter: Input::default(),
         filtering: false,
+        find: None,
+        finding: false,
         marks: BTreeSet::new(),
         anchor: None,
         focus: Focus::Objects,
@@ -756,7 +864,19 @@ impl App {
     }
 
     pub fn listing(&self) -> Option<&Listing> {
-        self.listings.get(&self.at)
+        match self.found() {
+            Some(find) => Some(&find.listing),
+            None => self.listings.get(&self.at),
+        }
+    }
+
+    /// The search the list shows.
+    pub fn found(&self) -> Option<&Find> {
+        self.find.as_ref().filter(|_| self.finding)
+    }
+
+    fn scanning(&self) -> bool {
+        self.find.as_ref().is_some_and(Find::running)
     }
 
     pub fn entry(&self) -> Option<&Entry> {
@@ -875,13 +995,14 @@ impl App {
             || self.deleting.is_some()
             || matches!(&self.overlay, Some(Overlay::Delete { removal: None, .. }))
             || matches!(&self.overlay, Some(Overlay::Info(i)) if matches!(i.scan, Scan::Running))
+            || self.scanning()
             || self.listings.values().any(|l| l.loading)
             || self.preview.as_ref().is_some_and(|p| matches!(p.shown, Shown::Loading))
     }
 
     fn say(&mut self, tone: Tone, text: impl Into<String>) {
         let text = text::clean(&text.into());
-        if tone == Tone::Error {
+        if matches!(tone, Tone::Error | Tone::Warning) {
             self.record(tone, text.clone());
         }
         self.toast = Some(Toast { text, tone, ticks: TOAST_TICKS });
@@ -964,12 +1085,17 @@ impl App {
     fn save_view(&mut self) {
         let cursor = self.entry().map(|e| e.key.clone()).unwrap_or_default();
         let filter = self.filter.text.clone();
-        self.views.insert(self.at.clone(), View { cursor, filter });
+        let view = View { cursor, filter };
+        match &mut self.find {
+            Some(find) if self.finding => find.view = view,
+            _ => drop(self.views.insert(self.at.clone(), view)),
+        }
     }
 
     fn enter(&mut self, at: Location, fx: &mut Vec<Effect>) {
         let view = self.views.get(&at).cloned().unwrap_or_default();
         self.at = at.clone();
+        self.finding = false;
         self.flash = None;
         self.filter = Input::new(&view.filter);
         self.filtering = false;
@@ -991,7 +1117,7 @@ impl App {
     }
 
     fn go(&mut self, at: Location, fx: &mut Vec<Effect>) {
-        if at == self.at {
+        if at == self.at && !self.finding {
             return;
         }
         self.save_view();
@@ -1001,7 +1127,7 @@ impl App {
     /// Recomputes what is shown, keeping the cursor on `key`.
     fn arrange(&mut self, key: Option<&str>) {
         let empty = Listing::default();
-        let listing = self.listings.get(&self.at).unwrap_or(&empty);
+        let listing = self.listing().unwrap_or(&empty);
         let visible = self.shown(listing, &self.filter.text);
         let found = key.and_then(|k| visible.iter().position(|i| listing.entries[*i].key == k));
         self.cursor = found.unwrap_or(self.cursor).min(visible.len().saturating_sub(1));
@@ -1029,13 +1155,22 @@ impl App {
         visible
     }
 
-    /// The parent column: its entries as the parent was left, and that filter.
-    pub fn parent_rows(&self) -> Option<(Vec<&Entry>, &str)> {
-        let up = self.at.parent()?;
-        let listing = self.listings.get(&up)?;
-        let filter = self.views.get(&up).map_or("", |v| v.filter.as_str());
-        let rows = self.shown(listing, filter).into_iter().map(|i| &listing.entries[i]).collect();
-        Some((rows, filter))
+    /// The parent, or the location searched, as it was left; `None` at the top.
+    pub fn parent_rows(&self) -> Option<Column<'_>> {
+        let (at, title, here) = if self.finding {
+            (self.at.clone(), "searched", None)
+        } else {
+            let up = self.at.parent()?;
+            let title = if up.is_root() { "buckets" } else { "parent" };
+            (up, title, Some(self.at.key_in_parent()))
+        };
+        let filter = self.views.get(&at).map_or("", |v| v.filter.as_str());
+        let rows = self
+            .listings
+            .get(&at)
+            .map(|l| self.shown(l, filter).into_iter().map(|i| &l.entries[i]).collect())
+            .unwrap_or_default();
+        Some(Column { title, rows, filter, here })
     }
 
     fn follow(&mut self) {
@@ -1054,6 +1189,10 @@ impl App {
     }
 
     fn refresh(&mut self, fx: &mut Vec<Effect>) {
+        if self.finding {
+            self.rescan(fx);
+            return;
+        }
         let at = self.at.clone();
         self.save_view();
         self.listings
@@ -1065,6 +1204,86 @@ impl App {
         self.visible.clear();
         self.arrange(Some(&view.cursor));
         self.relayout(fx);
+    }
+
+    /// Lists everything below `at` again, keeping the query and the cursor.
+    fn rescan(&mut self, fx: &mut Vec<Effect>) {
+        self.save_view();
+        let view = self.find.as_ref().map(|f| f.view.clone()).unwrap_or_default();
+        self.cache.clear();
+        self.preview = None;
+        self.scan(view.clone(), fx);
+        let at = self.at.clone();
+        self.ensure(&at, fx);
+        self.visible.clear();
+        self.arrange(Some(&view.cursor));
+        self.relayout(fx);
+    }
+
+    fn scan(&mut self, view: View, fx: &mut Vec<Effect>) {
+        let id = self.id();
+        let at = self.at.clone();
+        self.aws(format!("s3 ls {} --recursive", shell(&at.uri())));
+        fx.push(Effect::Find { epoch: self.epoch, id, at: at.clone() });
+        self.find = Some(Find::new(id, at, view));
+    }
+
+    /// Shows the search below `at`: the one left here, else a new one.
+    fn open_find(&mut self, fx: &mut Vec<Effect>) {
+        if self.finding {
+            self.anchor = None;
+            self.filtering = true;
+            return;
+        }
+        self.save_view();
+        if !self.find.as_ref().is_some_and(|f| f.at == self.at) {
+            self.scan(View::default(), fx);
+        }
+        let view = self.find.as_ref().map(|f| f.view.clone()).unwrap_or_default();
+        self.finding = true;
+        self.flash = None;
+        self.filter = Input::new(&view.filter);
+        self.filtering = true;
+        self.marks.clear();
+        self.anchor = None;
+        self.cursor = 0;
+        self.offset = 0;
+        self.arrange(Some(&view.cursor));
+        self.hovered(fx);
+        self.slide(true);
+    }
+
+    fn close_find(&mut self, fx: &mut Vec<Effect>) {
+        let at = self.at.clone();
+        self.go(at, fx);
+        self.slide(false);
+    }
+
+    fn found_page(&mut self, id: u64, entries: Vec<Entry>, scan: Scan, fx: &mut Vec<Effect>) {
+        let limit = self.config.int("find_limit") as usize;
+        let before = self.entry().map(|e| e.key.clone());
+        let Some(find) = self.find.as_mut().filter(|f| f.id == id && f.running()) else {
+            return;
+        };
+        let full = !entries.into_iter().all(|e| find.add(e, limit));
+        if full {
+            find.scan = Scan::Done;
+            find.cut = Some(Cut::Limit(limit));
+            fx.push(Effect::StopFind);
+        } else if !matches!(scan, Scan::Running) {
+            find.scan = scan;
+        }
+        let gap = find.gap().filter(|_| !find.running());
+        if let Some(gap) = gap {
+            self.say(Tone::Warning, gap);
+        }
+        if self.finding {
+            self.arrange(before.as_deref());
+            // Each page would restart the wait before a folder's contents load.
+            if self.entry().map(|e| e.key.as_str()) != before.as_deref() {
+                self.hovered(fx);
+            }
+        }
     }
 
     /// Where an entry of `at` leads.
@@ -1256,6 +1475,9 @@ impl App {
         self.preview = None;
         self.say(Tone::Info, format!("connection: {}", conn.label()));
         fx.push(Effect::Connect { epoch: self.epoch, conn: conn.clone() });
+        if self.find.take().is_some() {
+            fx.push(Effect::StopFind);
+        }
         let at = self.wanted.take().unwrap_or_else(|| Location::new(&conn.bucket, &conn.prefix));
         self.enter(at, fx);
     }
@@ -1302,6 +1524,7 @@ impl App {
                     }
                 }
             }
+            Action::Parent if self.finding => self.close_find(fx),
             Action::Parent => {
                 if let Some(up) = self.at.parent() {
                     let key = self.at.key_in_parent().to_owned();
@@ -1365,6 +1588,7 @@ impl App {
                 self.anchor = None;
                 self.filtering = true;
             }
+            Action::Find => self.open_find(fx),
             Action::Sort => {
                 self.anchor = None;
                 self.sort = match self.sort {
@@ -1441,7 +1665,15 @@ impl App {
                     said.push(format!("deletion stopped after {} of {}", d.done, d.total));
                     self.forget_bucket(&d.bucket, fx);
                 }
-                self.say(Tone::Info, said.join("; "));
+                let mut tone = Tone::Info;
+                if let Some(find) = self.find.as_mut().filter(|f| f.running()) {
+                    find.scan = Scan::Done;
+                    find.cut = Some(Cut::Stopped);
+                    fx.push(Effect::StopFind);
+                    said.extend(find.gap());
+                    tone = Tone::Warning;
+                }
+                self.say(tone, said.join("; "));
             }
             Action::Palette => {
                 self.overlay = Some(Overlay::Palette(Picker::default()));
@@ -1621,6 +1853,8 @@ impl App {
         } else if !self.filter.text.is_empty() {
             self.filter = Input::default();
             self.rearrange(fx);
+        } else if self.finding {
+            self.close_find(fx);
         }
     }
 
@@ -1631,7 +1865,8 @@ impl App {
             Action::Yank if !objects && self.pager.rows.is_empty() => Some("nothing to copy"),
             Action::Info | Action::Delete if !objects => Some("leave the preview first: press esc"),
             Action::Delete if self.deleting.is_some() => Some("a deletion is running"),
-            Action::InfoHere if self.at.is_root() => Some("open a bucket first"),
+            Action::InfoHere | Action::Find if self.at.is_root() => Some("open a bucket first"),
+            Action::Find if !objects => Some("leave the preview first: press esc"),
             Action::Download | Action::Yank | Action::Info | Action::Delete
                 if objects && self.selection().is_empty() =>
             {
@@ -1650,8 +1885,8 @@ impl App {
             Action::Next | Action::Prev if self.pager.matches.is_empty() => {
                 Some("no search matches: open a text object and press /")
             }
-            Action::Cancel if self.jobs.is_empty() && self.deleting.is_none() => {
-                Some("no download or deletion is running")
+            Action::Cancel if self.jobs.is_empty() && self.deleting.is_none() && !self.scanning() => {
+                Some("no download, deletion or search is running")
             }
             _ => None,
         }
@@ -2311,7 +2546,10 @@ impl App {
                 actions.push(Action::NextTab);
             }
         }
-        if !self.jobs.is_empty() || self.deleting.is_some() {
+        if self.focus == Focus::Objects && !self.at.is_root() && !self.finding {
+            actions.push(Action::Find);
+        }
+        if !self.jobs.is_empty() || self.deleting.is_some() || self.scanning() {
             actions.insert(0, Action::Cancel);
         }
         if self.focus == Focus::Objects {
@@ -2322,7 +2560,8 @@ impl App {
             .into_iter()
             .map(|a| (self.keymap.label_in(a, preview).to_owned(), spec_of(a).name, a))
             .collect();
-        let stuck = !self.marks.is_empty() || self.anchor.is_some() || !self.filter.text.is_empty();
+        let stuck =
+            !self.marks.is_empty() || self.anchor.is_some() || !self.filter.text.is_empty() || self.finding;
         if stuck || self.focus == Focus::Preview {
             bar.insert(0, ("esc".into(), spec_of(Action::Escape).name, Action::Escape));
         }
@@ -2451,6 +2690,7 @@ impl App {
             Msg::RemoveDone { job, result } => self.removed(job, result, &mut fx),
             Msg::Measured { id, stats, scan } => self.measured(id, *stats, scan),
             Msg::Described { id, bucket } => self.described(id, *bucket),
+            Msg::Found { id, entries, scan } => self.found_page(id, entries, scan, &mut fx),
             Msg::Profiles { epoch, names } if epoch == self.epoch => self.profiles = names,
             Msg::Completed { input: asked, matches } => self.completed(&asked, matches),
             Msg::Versions(result) => self.versions(result, &mut fx),
@@ -2548,11 +2788,21 @@ impl App {
         self.forget_bucket(&d.bucket, fx);
     }
 
-    /// Listings and previews of a bucket something was deleted from are stale.
+    /// Listings, searches and previews of a bucket something was deleted from are stale.
     fn forget_bucket(&mut self, bucket: &str, fx: &mut Vec<Effect>) {
         self.save_view();
         self.listings.retain(|l, _| l.bucket != bucket);
         self.cache.retain(|p| p.id.0 != bucket);
+        if self.find.as_ref().is_some_and(|f| f.at.bucket == bucket) {
+            if self.finding {
+                let filtering = self.filtering;
+                self.rescan(fx);
+                self.filtering = filtering;
+                return;
+            }
+            self.find = None;
+            fx.push(Effect::StopFind);
+        }
         if self.at.bucket == bucket {
             // Finishing in the background must not end the filter being typed.
             let filtering = self.filtering;
@@ -2563,7 +2813,7 @@ impl App {
     }
 
     fn listed(&mut self, at: Location, request: u64, result: Result<Page, Failure>, fx: &mut Vec<Effect>) {
-        let here = at == self.at;
+        let here = at == self.at && !self.finding;
         let key = if here { self.entry().map(|e| e.key.clone()) } else { None };
         let Some(listing) = self.listings.get_mut(&at).filter(|l| l.request == request) else {
             return;

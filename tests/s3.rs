@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use seeek::app::{App, Boot, Effect, Msg, Overlay, Scan, start};
+use seeek::app::{App, Boot, Cut, Effect, Msg, Overlay, Scan, start};
 use seeek::config::{Config, Connection, Sources};
 use seeek::keys::Key;
 use seeek::location::Location;
@@ -107,6 +107,36 @@ async fn info_reaches_the_dialog() {
     s.until(|a| matches!(&a.overlay, Some(Overlay::Info(i)) if matches!(i.scan, Scan::Done))).await;
     let Some(Overlay::Info(info)) = &s.app.overlay else { panic!() };
     assert_eq!(info.stats.total.objects, 2500);
+}
+
+#[tokio::test]
+async fn find_lists_every_folder_and_object_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::new("docs/", dir.path());
+    s.until(|a| !a.visible.is_empty()).await;
+    s.keys("F");
+    s.until(|a| a.find.as_ref().is_some_and(|f| !f.running())).await;
+    let find = s.app.find.as_ref().unwrap();
+    assert!(find.gap().is_none());
+    let names: Vec<_> = find.listing.entries.iter().map(|e| e.name.as_str()).collect();
+    for want in ["reports/", "reports/2026/", "reports/2026/january.txt", "odd/日本語.txt", "readme.md"] {
+        assert_eq!(names.iter().filter(|n| **n == want).count(), 1, "{want}: {names:?}");
+    }
+    s.keys("2026 jan");
+    let shown: Vec<_> =
+        s.app.visible.iter().map(|i| s.app.listing().unwrap().entries[*i].name.as_str()).collect();
+    assert_eq!(shown, ["reports/2026/january.txt"]);
+}
+
+#[tokio::test]
+async fn find_stops_at_its_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::with(&[("find_limit", "1000")], "bulk", dir.path());
+    s.until(|a| !a.visible.is_empty()).await;
+    s.keys("F");
+    s.until(|a| a.find.as_ref().is_some_and(|f| !f.running())).await;
+    let find = s.app.find.as_ref().unwrap();
+    assert_eq!((find.listing.entries.len(), find.cut), (1000, Some(Cut::Limit(1000))));
 }
 
 #[tokio::test]

@@ -40,6 +40,11 @@ every result comes back as a `Msg`. `ui.rs` draws and decides nothing;
   `not allowed`, so a narrow IAM role still gets the rest.
 - **Info keeps totals, not keys**: distinct extensions are capped, so memory
   does not grow with the listing. One scan runs at a time.
+- **A search keeps rows, up to `find_limit`.** `F` lists below the location
+  without a delimiter and derives the folder rows from the keys. It runs on
+  after the results are left and is kept for `F` at the same place. Whatever
+  ends it short (the limit, `ctrl-k`, an error) stays in the list's title and
+  the status line: results that look complete must be.
 - **Previews are bounded and debounced**: `preview_bytes` from the start of the
   object, 120 ms after the cursor rests.
   Its headers fill the Info tab; tags cost a GetObjectTagging only when the

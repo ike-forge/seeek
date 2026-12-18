@@ -234,6 +234,18 @@ const DELETE_BATCH: usize = 1000;
 const DELETE_STEPS: usize = 20;
 const DELETE_MIN: usize = 10;
 
+fn object(o: &Object, name: String) -> Entry {
+    Entry {
+        kind: Kind::Object,
+        key: o.key().unwrap_or_default().into(),
+        name,
+        size: unsigned(o.size()),
+        modified: o.last_modified().map(|t| t.secs()),
+        class: o.storage_class().map(|c| c.as_str().to_owned()).unwrap_or_default(),
+        etag: o.e_tag().unwrap_or_default().into(),
+    }
+}
+
 fn delete_batch(total: usize) -> usize {
     let raw = total.div_ceil(DELETE_STEPS).max(DELETE_MIN);
     let unit = 10usize.pow(raw.ilog10());
@@ -339,16 +351,7 @@ impl Store {
             }
             // The zero-byte "directory" object is the listing itself.
             for o in out.contents().iter().filter(|o| o.key() != Some(&at.prefix)) {
-                let key = o.key().unwrap_or_default();
-                entries.push(Entry {
-                    kind: Kind::Object,
-                    key: key.into(),
-                    name: name(key),
-                    size: unsigned(o.size()),
-                    modified: o.last_modified().map(|t| t.secs()),
-                    class: o.storage_class().map(|c| c.as_str().to_owned()).unwrap_or_default(),
-                    etag: o.e_tag().unwrap_or_default().into(),
-                });
+                entries.push(object(o, name(o.key().unwrap_or_default())));
             }
             let next = out.next_continuation_token().filter(|_| out.is_truncated() == Some(true));
             return Ok(Page { entries, next: next.map(str::to_owned) });
@@ -515,6 +518,21 @@ impl Store {
             .await?;
         }
         Ok(())
+    }
+
+    /// Every object below `at` but its own marker, page by page, named relative to it.
+    pub async fn find(&self, at: &Location, mut found: impl FnMut(Vec<Entry>)) -> Result<(), Failure> {
+        self.walk(&at.bucket, &at.prefix, |page| {
+            let entries = page
+                .iter()
+                .filter_map(|o| {
+                    let rel = o.key()?.strip_prefix(&at.prefix).filter(|r| !r.is_empty())?;
+                    Some(object(o, text::clean(rel)))
+                })
+                .collect();
+            found(entries);
+        })
+        .await
     }
 
     /// Every object below a prefix, page by page.
