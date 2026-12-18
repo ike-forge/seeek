@@ -27,6 +27,9 @@ every result comes back as a `Msg`. `ui.rs` draws and decides nothing;
   exactly those keys, in DeleteObjects batches of a round size (10, 20, …
   100, 200, … up to the API's 1000) aiming for 20 progress steps. Each batch carries a
   Content-MD5 beside the SDK's CRC32: Outscale rejects it without one.
+- **A copied URL is built, not asked for**: virtual-hosted unless path style
+  is set or the bucket has a dot, as the console shows it. Version IDs are the
+  one copy that sends requests: a HEAD per object, eight at a time.
 - **Stale results are dropped by number.** Connections carry an epoch,
   listings and previews a request id.
 - **Slides count frames, not time**: the runtime sends `Msg::Frame` every

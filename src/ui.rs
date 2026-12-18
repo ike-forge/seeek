@@ -11,7 +11,7 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::app::{
-    App, CONFLICT, Flash, Focus, Info, Listing, Lit, Overlay, Phase, Picker, Scan, Shown, Tone,
+    App, CONFLICT, Field, Flash, Focus, Info, Listing, Lit, Overlay, Phase, Picker, Scan, Shown, Tone,
     overlay_offset,
 };
 use crate::config::Choice;
@@ -849,6 +849,7 @@ impl Ui<'_, '_> {
                 self.choices(Self::below(inner, 4), *cursor, rows);
             }
             Overlay::Delete { targets, removal, .. } => self.delete(area, targets, removal.as_ref()),
+            Overlay::Copy { targets, cursor } => self.copy(area, targets, *cursor),
             Overlay::ReadOnly => {
                 let inner = self.dialog(area, "Read-only");
                 let text = format!(
@@ -930,6 +931,44 @@ impl Ui<'_, '_> {
             ]);
             self.line(body, y as u16, line, None);
         }
+    }
+
+    /// Each row shows what it copies of the first target that has it.
+    fn copy(&mut self, area: Rect, targets: &[Target], cursor: usize) {
+        let app = self.app;
+        let inner = self.dialog(area, "Copy");
+        let room = usize::from(inner.width).saturating_sub(1);
+        let what = match targets {
+            [one] => one.uri(),
+            many => format!("{} entries of {}", many.len(), app.at.uri()),
+        };
+        let what = self.level.cut(&clean(&what), room);
+        self.line(inner, 0, Line::from(self.span(Role::text_dim, format!(" {what}"))), None);
+        let room = room.saturating_sub(2 + 12);
+        let rows = Field::ALL
+            .iter()
+            .map(|&field| {
+                let had: Vec<&Target> = targets.iter().filter(|t| field.applies(t.kind)).collect();
+                let value = match (field, had.first()) {
+                    (_, None) => None,
+                    (Field::Version, Some(_)) => Some(format!("asks S3 for {} object(s)", had.len())),
+                    (_, Some(first)) => {
+                        let more =
+                            if had.len() > 1 { format!("  +{} more", had.len() - 1) } else { String::new() };
+                        app.copy_value(field, first)
+                            .map(|v| self.level.cut(&clean(&v), room.saturating_sub(more.len())) + &more)
+                    }
+                };
+                let off = value.is_none();
+                let role = |on| if off { Role::border } else { on };
+                Line::from(vec![
+                    self.span(role(Role::shortcut), format!("{} ", field.key())),
+                    self.span(role(Role::text), format!("{:<12}", field.label())),
+                    self.span(role(Role::text_dim), value.unwrap_or_else(|| field.only().to_owned())),
+                ])
+            })
+            .collect();
+        self.choices(Self::below(inner, 2), cursor, rows);
     }
 
     fn delete(&mut self, area: Rect, targets: &[Target], removal: Option<&crate::s3::Removal>) {

@@ -582,7 +582,7 @@ fn yanked(fx: &[Effect]) -> (String, u64) {
 fn a_yank_spends_the_range_returns_to_the_anchor_and_flashes() {
     let mut a = app();
     keys(&mut a, "jvj");
-    let (text, id) = yanked(&keys(&mut a, "y"));
+    let (text, id) = yanked(&keys(&mut a, "yy"));
     assert_eq!(text.lines().count(), 2);
     assert!(!text.ends_with('\n'));
     assert_eq!((a.cursor, a.anchor, a.marks.len()), (1, None, 0));
@@ -908,4 +908,42 @@ fn an_empty_survey_closes_the_question() {
     a.update(Msg::Surveyed { job, result: Ok(Removal::default()) });
     assert!(a.overlay.is_none());
     assert_eq!(a.toast.as_ref().unwrap().text, "nothing to delete");
+}
+
+#[test]
+fn the_copy_menu_takes_a_line_per_entry_that_has_the_field() {
+    let mut a = app();
+    let at = a.at.clone();
+    for e in &mut a.listings.get_mut(&at).unwrap().entries {
+        e.etag = format!("\"{}-tag\"", e.key);
+    }
+    keys(&mut a, "y");
+    assert!(matches!(a.overlay, Some(Overlay::Copy { .. })));
+    let shown = frame(&a);
+    assert!(shown.contains("ARN") && shown.contains("arn:aws:s3:::b/dir/"), "{shown}");
+    keys(&mut a, "e");
+    assert!(matches!(a.overlay, Some(Overlay::Copy { .. })), "a prefix has no ETag");
+    keys(&mut a, "\u{1b}Vj");
+    let (text, _) = yanked(&keys(&mut a, "ye"));
+    assert_eq!(text, "a.md-tag");
+    assert!(a.toast.as_ref().unwrap().text.contains("1 without one"));
+    keys(&mut a, "kVj");
+    let (text, _) = yanked(&keys(&mut a, "ya"));
+    assert_eq!(text, "arn:aws:s3:::b/dir/\narn:aws:s3:::b/a.md");
+    assert!(a.overlay.is_none() && a.anchor.is_none());
+}
+
+#[test]
+fn version_ids_are_read_for_the_selected_objects() {
+    let mut a = app();
+    keys(&mut a, "Vjj");
+    let fx = keys(&mut a, "yv");
+    let Some(Effect::Versions { targets, .. }) = fx.iter().find(|e| matches!(e, Effect::Versions { .. }))
+    else {
+        panic!("{fx:?}")
+    };
+    let keys: Vec<_> = targets.iter().map(|t| t.key.as_str()).collect();
+    assert_eq!(keys, ["a.md", "b.txt"]);
+    let fx = a.update(Msg::Versions(Ok(vec!["v1".into(), "null".into()])));
+    assert!(matches!(&fx[..], [Effect::Yank(text)] if text == "v1\nnull"));
 }

@@ -50,7 +50,7 @@ async fn lists_buckets_prefixes_and_pages() {
     let root = s.list(&Location::default(), None).await.unwrap();
     let mut names: Vec<_> = root.entries.iter().map(|e| e.key.as_str()).collect();
     names.sort_unstable();
-    assert_eq!(names, ["bulk", "docs", "empty"]);
+    assert_eq!(names, ["bulk", "docs", "empty", "versions"]);
 
     let reports = s.list(&Location::parse("docs/reports"), None).await.unwrap();
     let names: Vec<_> = reports.entries.iter().map(|e| e.name.as_str()).collect();
@@ -66,6 +66,27 @@ async fn lists_buckets_prefixes_and_pages() {
         }
     }
     assert_eq!(total, 2500);
+}
+
+#[tokio::test]
+async fn copies_the_current_version_id_and_null_where_there_is_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::new("versions", dir.path());
+    s.until(|a| a.visible.len() == 1).await;
+    s.keys("yv");
+    // Answered by hand: the runtime would put it on this machine's clipboard.
+    let ids = loop {
+        match tokio::time::timeout(Duration::from_secs(20), s.rx.recv()).await.unwrap().unwrap() {
+            Msg::Versions(result) => break result.unwrap(),
+            msg => {
+                let fx = s.app.update(msg);
+                s.apply(fx);
+            }
+        }
+    };
+    let current = writer().head_object().bucket("versions").key("kept.txt").send().await.unwrap();
+    assert_eq!(ids, [current.version_id().unwrap()]);
+    assert_eq!(store().version("docs", "readme.md").await.unwrap(), "null");
 }
 
 #[tokio::test]

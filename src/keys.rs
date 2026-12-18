@@ -170,7 +170,7 @@ pub const SPECS: &[Spec] = &[
         &["y"],
         "copy",
         "Objects",
-        "yank the s3:// URI, or the preview's selection or line",
+        "copy the URI, URL, ARN, key, name, ETag or version ID; in the preview, the selection or line",
     ),
     cursor(Action::WordNext, "word_next", &["w"], "next word"),
     cursor(Action::WordBack, "word_back", &["b"], "previous word"),

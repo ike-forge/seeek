@@ -93,6 +93,42 @@ impl Target {
         }
     }
 
+    /// The `https://` address, as the console shows it; a custom endpoint keeps its scheme.
+    pub fn url(&self, conn: &Connection) -> String {
+        let bucket = &self.bucket;
+        let path = if self.kind == Kind::Bucket { String::new() } else { escape(&self.key) };
+        // A dotted bucket breaks the virtual host's wildcard certificate.
+        let path_style = conn.path_style || bucket.contains('.');
+        let (scheme, host) = if conn.endpoint.is_empty() {
+            let domain = if conn.region.starts_with("cn-") { "amazonaws.com.cn" } else { "amazonaws.com" };
+            let host = match conn.region.as_str() {
+                "" | "us-east-1" => format!("s3.{domain}"),
+                region => format!("s3.{region}.{domain}"),
+            };
+            ("https", host)
+        } else {
+            let endpoint = conn.endpoint.trim_end_matches('/');
+            endpoint.split_once("://").map_or(("https", endpoint.to_owned()), |(s, h)| (s, h.to_owned()))
+        };
+        if path_style {
+            format!("{scheme}://{host}/{bucket}/{path}")
+        } else {
+            format!("{scheme}://{bucket}.{host}/{path}")
+        }
+    }
+
+    pub fn arn(&self, region: &str) -> String {
+        let partition = match region {
+            r if r.starts_with("cn-") => "aws-cn",
+            r if r.starts_with("us-gov-") => "aws-us-gov",
+            _ => "aws",
+        };
+        match self.kind {
+            Kind::Bucket => format!("arn:{partition}:s3:::{}", self.bucket),
+            Kind::Prefix | Kind::Object => format!("arn:{partition}:s3:::{}/{}", self.bucket, self.key),
+        }
+    }
+
     /// The last path segment, without the delimiter; may be unusable as a file name.
     pub fn base(&self) -> &str {
         match self.kind {
@@ -133,6 +169,19 @@ pub struct Removal {
     pub bucket: String,
     pub keys: Vec<String>,
     pub bytes: u64,
+}
+
+/// Percent-encodes all but unreserved characters and the delimiter.
+fn escape(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    for b in key.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out += &format!("%{b:02X}");
+        }
+    }
+    out
 }
 
 /// DeleteObjects takes at most this many keys.
@@ -336,6 +385,26 @@ impl Store {
                 encoding: out.content_encoding().unwrap_or_default().into(),
                 metadata,
             });
+        }
+    }
+
+    /// The current version's ID; `null`, as S3 names it, where the bucket keeps none.
+    pub async fn version(&self, bucket: &str, key: &str) -> Result<String, Failure> {
+        loop {
+            let sent = self
+                .client(bucket)
+                .await?
+                .head_object()
+                .bucket(bucket)
+                .key(key)
+                .set_request_payer(self.payer())
+                .send()
+                .await;
+            return match sent {
+                Ok(out) => Ok(out.version_id().unwrap_or("null").to_owned()),
+                Err(e) if self.redirected(bucket, &e) => continue,
+                Err(e) => Err(describe(&e)),
+            };
         }
     }
 
@@ -749,5 +818,41 @@ mod tests {
         assert_eq!(delete_batch(6860), 400);
         assert_eq!(delete_batch(20_000), 1000);
         assert_eq!(delete_batch(1_000_000), 1000);
+    }
+
+    fn conn(flags: &[(&str, &str)]) -> Connection {
+        let flags = flags.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        let sources = crate::config::Sources { flags, ..Default::default() };
+        crate::config::Config::load(&sources).unwrap().connection()
+    }
+
+    fn object(bucket: &str, key: &str) -> Target {
+        Target { kind: Kind::Object, bucket: bucket.into(), key: key.into(), size: 0 }
+    }
+
+    #[test]
+    fn urls_follow_the_endpoint_and_escape_the_key() {
+        let t = object("b", "a dir/ü&x.txt");
+        assert_eq!(t.url(&conn(&[])), "https://b.s3.amazonaws.com/a%20dir/%C3%BC%26x.txt");
+        assert_eq!(
+            t.url(&conn(&[("region", "eu-west-3")])),
+            "https://b.s3.eu-west-3.amazonaws.com/a%20dir/%C3%BC%26x.txt"
+        );
+        assert_eq!(
+            object("b.c", "k").url(&conn(&[("region", "cn-north-1")])),
+            "https://s3.cn-north-1.amazonaws.com.cn/b.c/k"
+        );
+        assert_eq!(object("b", "k").url(&conn(&[("endpoint", "http://h:9000/")])), "http://h:9000/b/k");
+        let virtual_host = conn(&[("endpoint", "https://h.example"), ("path_style", "false")]);
+        assert_eq!(object("b", "k").url(&virtual_host), "https://b.h.example/k");
+        let bucket = Target { kind: Kind::Bucket, ..object("b", "") };
+        assert_eq!(bucket.url(&conn(&[])), "https://b.s3.amazonaws.com/");
+    }
+
+    #[test]
+    fn arns_name_the_partition() {
+        assert_eq!(object("b", "k/x").arn(""), "arn:aws:s3:::b/k/x");
+        assert_eq!(object("b", "k").arn("us-gov-west-1"), "arn:aws-us-gov:s3:::b/k");
+        assert_eq!(Target { kind: Kind::Bucket, ..object("b", "") }.arn("cn-north-1"), "arn:aws-cn:s3:::b");
     }
 }

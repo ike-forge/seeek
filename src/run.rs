@@ -32,6 +32,8 @@ const HOVER: Duration = Duration::from_millis(120);
 const FLASH: Duration = Duration::from_millis(480);
 const TICK: Duration = Duration::from_millis(250);
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+/// HeadObject requests in flight for a version ID copy.
+const VERSIONS: usize = 8;
 /// Progress is worth a frame this often, not once per chunk.
 const PROGRESS: u64 = 256 * 1024;
 
@@ -202,6 +204,24 @@ impl Runtime {
                 tokio::task::spawn_blocking(move || {
                     let matches = complete(&input, home.as_deref(), &cwd);
                     let _ = tx.send(Msg::Completed { input, matches });
+                });
+            }
+            Effect::Versions { epoch, targets } => {
+                let Some(store) = self.stores.get(&epoch).cloned() else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let result = futures::stream::iter(targets)
+                        .map(|t| {
+                            let store = store.clone();
+                            async move { store.version(&t.bucket, &t.key).await }
+                        })
+                        .buffered(VERSIONS)
+                        .collect::<Vec<_>>()
+                        .await
+                        .into_iter()
+                        .collect();
+                    let _ = tx.send(Msg::Versions(result));
                 });
             }
             Effect::Yank(text) => {

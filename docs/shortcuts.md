@@ -12,7 +12,7 @@ twice.
 | `w` `b` `e` `0` `$` | in the preview: by word, to the line's ends | vim |
 | `d` | delete the entry or marks; asks `y`/`n`, defaulting to no; on a read-only connection, says so instead | vim, LazyGit |
 | `i` `I` | statistics of the entry or marks / of the open location | free (IntelliJ's `ctrl-i` arrives as `Tab`); shifted is the stronger variant |
-| `y` | yank the `s3://` URI; in the log, the line; in the preview, the selection, else the line. Spends marks and range, flashes what it took; a zoomed preview hides the rows, so a URI yank toasts there | vim |
+| `y` | open the copy menu: `y` URI, `u` URL, `a` ARN, `p` key, `n` name, `e` ETag, `v` version ID; in the log, the line; in the preview, the selection, else the line. Spends marks and range, flashes what it took; a zoomed preview hides the rows, so it toasts there | vim, LazyGit's copy menu; `yy` keeps the URI one key away |
 | `/` | filter the list (fuzzy: `scor nvi` keeps `scoring-nvidia-…`, the matched letters lit), search the pickers, and the preview incrementally | vim |
 | `n` `N` | next / previous match | vim |
 | `s` `S` | sort by name, size, modified / reverse | LazyDB; shifted is the stronger variant |

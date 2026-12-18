@@ -213,22 +213,105 @@ impl Picker {
     }
 }
 
+/// What the copy menu offers, in its order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    Uri,
+    Url,
+    Arn,
+    Path,
+    Name,
+    Etag,
+    Version,
+}
+
+impl Field {
+    pub const ALL: [Self; 7] =
+        [Self::Uri, Self::Url, Self::Arn, Self::Path, Self::Name, Self::Etag, Self::Version];
+
+    /// `y` first, so `yy` copies the URI as before.
+    pub fn key(self) -> char {
+        match self {
+            Self::Uri => 'y',
+            Self::Url => 'u',
+            Self::Arn => 'a',
+            Self::Path => 'p',
+            Self::Name => 'n',
+            Self::Etag => 'e',
+            Self::Version => 'v',
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Uri => "S3 URI",
+            Self::Url => "URL",
+            Self::Arn => "ARN",
+            Self::Path => "key",
+            Self::Name => "name",
+            Self::Etag => "ETag",
+            Self::Version => "version ID",
+        }
+    }
+
+    pub fn applies(self, kind: Kind) -> bool {
+        match self {
+            Self::Uri | Self::Url | Self::Arn | Self::Name => true,
+            Self::Path => kind != Kind::Bucket,
+            Self::Etag | Self::Version => kind == Kind::Object,
+        }
+    }
+
+    /// Why it is greyed out when nothing selected has it.
+    pub fn only(self) -> &'static str {
+        match self {
+            Self::Path => "buckets have none",
+            _ => "objects only",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Overlay {
     Palette(Picker),
-    Themes { cursor: usize, before: usize },
+    Themes {
+        cursor: usize,
+        before: usize,
+    },
     Connections(Picker),
     Goto(Input),
-    Download { input: Input, targets: Vec<Target>, error: Option<String>, hints: Vec<String> },
-    Conflict { job: u64, plan: Plan, cursor: usize },
+    Download {
+        input: Input,
+        targets: Vec<Target>,
+        error: Option<String>,
+        hints: Vec<String>,
+    },
+    Conflict {
+        job: u64,
+        plan: Plan,
+        cursor: usize,
+    },
     // Opens on the key, so a `y` meant for something else cannot answer it;
     // `removal` is `None` while the keys below prefixes are listed.
-    Delete { job: u64, targets: Vec<Target>, removal: Option<Removal> },
+    Delete {
+        job: u64,
+        targets: Vec<Target>,
+        removal: Option<Removal>,
+    },
+    /// `targets` in drawn order.
+    Copy {
+        targets: Vec<Target>,
+        cursor: usize,
+    },
     ReadOnly,
     Quit,
     Info(Box<Info>),
-    Log { cursor: usize },
-    Diagnostics { scroll: usize },
+    Log {
+        cursor: usize,
+    },
+    Diagnostics {
+        scroll: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -273,19 +356,65 @@ pub enum Msg {
     Frame,
     HoverDue(u64),
     FlashDone(u64),
-    Listed { epoch: u64, at: Location, request: u64, result: Result<Page, Failure> },
-    Previewed { epoch: u64, request: u64, result: Result<(Arc<Head>, Doc), Failure> },
-    Rendered { epoch: u64, request: u64, doc: Doc },
-    Planned { job: u64, result: Result<Plan, Failure> },
-    Progress { job: u64, bytes: u64 },
-    FileDone { job: u64, outcome: Result<bool, Failure> },
-    JobDone { job: u64 },
-    Surveyed { job: u64, result: Result<Removal, Failure> },
-    Removed { job: u64, deleted: usize, errors: Vec<String> },
-    RemoveDone { job: u64, result: Result<(), Failure> },
-    Measured { id: u64, stats: Box<Stats>, scan: Scan },
-    Profiles { epoch: u64, names: Vec<String> },
-    Completed { input: String, matches: Vec<String> },
+    Listed {
+        epoch: u64,
+        at: Location,
+        request: u64,
+        result: Result<Page, Failure>,
+    },
+    Previewed {
+        epoch: u64,
+        request: u64,
+        result: Result<(Arc<Head>, Doc), Failure>,
+    },
+    Rendered {
+        epoch: u64,
+        request: u64,
+        doc: Doc,
+    },
+    Planned {
+        job: u64,
+        result: Result<Plan, Failure>,
+    },
+    Progress {
+        job: u64,
+        bytes: u64,
+    },
+    FileDone {
+        job: u64,
+        outcome: Result<bool, Failure>,
+    },
+    JobDone {
+        job: u64,
+    },
+    Surveyed {
+        job: u64,
+        result: Result<Removal, Failure>,
+    },
+    Removed {
+        job: u64,
+        deleted: usize,
+        errors: Vec<String>,
+    },
+    RemoveDone {
+        job: u64,
+        result: Result<(), Failure>,
+    },
+    Measured {
+        id: u64,
+        stats: Box<Stats>,
+        scan: Scan,
+    },
+    Profiles {
+        epoch: u64,
+        names: Vec<String>,
+    },
+    Completed {
+        input: String,
+        matches: Vec<String>,
+    },
+    /// In the order asked for.
+    Versions(Result<Vec<String>, Failure>),
     Note(Tone, String),
 }
 
@@ -358,6 +487,11 @@ pub enum Effect {
         conn: Connection,
     },
     Complete(String),
+    /// Reads the version IDs, then answers [`Msg::Versions`].
+    Versions {
+        epoch: u64,
+        targets: Vec<Target>,
+    },
     Yank(String),
     /// Ends the flash of this id. A timer: the shared tick is too coarse.
     Flash(u64),
@@ -593,32 +727,84 @@ impl App {
         self.listing()?.entries.get(*self.visible.get(self.cursor)?)
     }
 
-    /// As nvim's `y`: takes the selection in drawn order, spends it, returns
-    /// to the anchor and flashes what it took.
-    fn yank(&mut self, fx: &mut Vec<Effect>) {
+    /// Opens the copy menu on the selection in drawn order.
+    fn yank(&mut self) {
         let Some(listing) = self.listing() else {
             return;
         };
         let rows: BTreeMap<&str, usize> =
             self.visible.iter().enumerate().map(|(row, i)| (listing.entries[*i].key.as_str(), row)).collect();
-        let key = |t: &Target| if t.kind == Kind::Bucket { t.bucket.clone() } else { t.key.clone() };
         let mut targets = self.selection();
-        if targets.is_empty() {
-            return;
+        targets.sort_by_key(|t| rows.get(listed_key(t)).copied().unwrap_or(usize::MAX));
+        if !targets.is_empty() {
+            self.overlay = Some(Overlay::Copy { targets, cursor: 0 });
         }
-        targets.sort_by_key(|t| rows.get(key(t).as_str()).copied().unwrap_or(usize::MAX));
-        let keys = targets.iter().map(key).collect();
-        let uris: Vec<String> = targets.iter().map(Target::uri).collect();
-        fx.push(Effect::Yank(uris.join("\n")));
+    }
+
+    /// What `field` copies of `target`; `None` where it has none or S3 must be asked.
+    pub fn copy_value(&self, field: Field, target: &Target) -> Option<String> {
+        if !field.applies(target.kind) {
+            return None;
+        }
+        match field {
+            Field::Uri => Some(target.uri()),
+            Field::Url => Some(target.url(&self.conn)),
+            Field::Arn => Some(target.arn(&self.conn.region)),
+            Field::Path => Some(target.key.clone()),
+            Field::Name => Some(target.base().to_owned()),
+            Field::Etag => {
+                let entry = self.listing()?.entries.iter().find(|e| e.key == target.key)?;
+                Some(entry.etag.trim_matches('"').to_owned()).filter(|e| !e.is_empty())
+            }
+            Field::Version => None,
+        }
+    }
+
+    /// As nvim's `y`: copies a line per target that has `field`, spends the
+    /// selection, returns to the anchor and flashes what it took. False when
+    /// no target has it.
+    fn copy(&mut self, field: Field, targets: &[Target], fx: &mut Vec<Effect>) -> bool {
+        let kept: Vec<Target> = targets.iter().filter(|t| field.applies(t.kind)).cloned().collect();
+        let lines: Vec<String> = kept.iter().filter_map(|t| self.copy_value(field, t)).collect();
+        let (label, n) = (field.label(), kept.len());
+        if kept.is_empty() || (field != Field::Version && lines.is_empty()) {
+            self.say(Tone::Info, format!("nothing selected has a {label}"));
+            return false;
+        }
+        if field == Field::Version {
+            for t in &kept {
+                self.aws(format!("s3api head-object --bucket {} --key {}", shell(&t.bucket), shell(&t.key)));
+            }
+            fx.push(Effect::Versions { epoch: self.epoch, targets: kept.clone() });
+            self.say(Tone::Info, format!("reading {n} {label}{}", plural(n)));
+        } else {
+            let (m, skipped) = (lines.len(), targets.len() - lines.len());
+            fx.push(Effect::Yank(lines.join("\n")));
+            if skipped > 0 {
+                self.say(Tone::Info, format!("copied {m} {label}{}; {skipped} without one", plural(m)));
+            } else if self.areas().objects.width == 0 {
+                // A zoomed preview hides the rows that would flash.
+                self.say(Tone::Success, format!("copied {m} {label}{}", plural(m)));
+            }
+        }
         self.marks.clear();
         if let Some(anchor) = self.anchor.take() {
             self.step(anchor, fx);
         }
-        // A zoomed preview hides the rows that would flash.
-        if self.areas().objects.width == 0 {
-            self.say(Tone::Success, format!("copied {}", uris.len()));
-        }
+        let keys = kept.iter().map(|t| listed_key(t).to_owned()).collect();
         self.light(Lit::Rows(keys), fx);
+        true
+    }
+
+    fn versions(&mut self, result: Result<Vec<String>, Failure>, fx: &mut Vec<Effect>) {
+        match result {
+            Ok(ids) => {
+                let n = ids.len();
+                fx.push(Effect::Yank(ids.join("\n")));
+                self.say(Tone::Success, format!("copied {n} version ID{}", plural(n)));
+            }
+            Err(e) => self.say(Tone::Error, format!("cannot read version IDs: {}", e.message)),
+        }
     }
 
     fn yank_text(&mut self, fx: &mut Vec<Effect>) {
@@ -1111,7 +1297,7 @@ impl App {
             }
             // Handled by the focused preview, and unavailable elsewhere.
             Action::WordNext | Action::WordBack | Action::WordEnd | Action::LineStart | Action::LineEnd => {}
-            Action::Yank => self.yank(fx),
+            Action::Yank => self.yank(),
             Action::Download => {
                 let targets = self.selection();
                 let input = Input::new(&self.default_path(&targets));
@@ -1636,6 +1822,30 @@ impl App {
                 }
                 _ => {}
             },
+            Overlay::Copy { targets, cursor } => {
+                let field = match key {
+                    Key::Esc | Key::Char('q') => return,
+                    Key::Enter => Field::ALL.get(*cursor).copied(),
+                    Key::Char('j') => {
+                        *cursor = (*cursor + 1).min(Field::ALL.len() - 1);
+                        None
+                    }
+                    Key::Char('k') => {
+                        *cursor = cursor.saturating_sub(1);
+                        None
+                    }
+                    Key::Char(c) => Field::ALL.iter().copied().find(|f| f.key() == c),
+                    _ => {
+                        *cursor = step(*cursor, Field::ALL.len());
+                        None
+                    }
+                };
+                if let Some(field) = field
+                    && self.copy(field, targets, fx)
+                {
+                    return;
+                }
+            }
             Overlay::ReadOnly => {
                 if matches!(key, Key::Esc | Key::Enter | Key::Char('q')) {
                     return;
@@ -1898,6 +2108,7 @@ impl App {
             Overlay::Download { .. } => 8,
             Overlay::Conflict { .. } => 7,
             Overlay::Delete { .. } => 4,
+            Overlay::Copy { .. } => 2 + Field::ALL.len(),
             Overlay::ReadOnly => 4,
             Overlay::Quit => 2,
         };
@@ -1918,6 +2129,7 @@ impl App {
             Overlay::Download { .. } => &[(Key::Enter, "Download"), (Key::Tab, "Complete path")],
             Overlay::Conflict { .. } => &[(Key::Enter, "Confirm")],
             Overlay::Delete { .. } => &[(Key::Enter, "Keep"), (Key::Char('y'), "Delete")],
+            Overlay::Copy { .. } => &[(Key::Enter, "Copy")],
             Overlay::ReadOnly => &[(Key::Enter, "Close")],
             Overlay::Quit => &[(Key::Enter, "Stay"), (Key::Char('y'), "Quit")],
             Overlay::Info(_) => &[(Key::Enter, "Close"), (Key::Char('y'), "Copy")],
@@ -1968,6 +2180,10 @@ impl App {
             }
             Overlay::Themes { cursor, .. } => pick(cursor, Some(row), rows, self.themes.len()),
             Overlay::Conflict { cursor, .. } => pick(cursor, row.checked_sub(4), 3, 3),
+            Overlay::Copy { cursor, .. } => {
+                let n = Field::ALL.len();
+                pick(cursor, row.checked_sub(2), n, n)
+            }
             _ => false,
         };
         if picked {
@@ -2011,10 +2227,7 @@ impl App {
         let preview = self.focus == Focus::Preview;
         let mut bar: Vec<_> = actions
             .into_iter()
-            .map(|a| {
-                let name = if a == Action::Yank && !preview { "copy URI" } else { spec_of(a).name };
-                (self.keymap.label_in(a, preview).to_owned(), name, a)
-            })
+            .map(|a| (self.keymap.label_in(a, preview).to_owned(), spec_of(a).name, a))
             .collect();
         let stuck = !self.marks.is_empty() || self.anchor.is_some() || !self.filter.text.is_empty();
         if stuck || self.focus == Focus::Preview {
@@ -2146,6 +2359,7 @@ impl App {
             Msg::Measured { id, stats, scan } => self.measured(id, *stats, scan),
             Msg::Profiles { epoch, names } if epoch == self.epoch => self.profiles = names,
             Msg::Completed { input: asked, matches } => self.completed(&asked, matches),
+            Msg::Versions(result) => self.versions(result, &mut fx),
             Msg::Note(tone, text) => self.say(tone, text),
             _ => {}
         }
@@ -2303,6 +2517,15 @@ impl App {
         }
         *hints = if matches.len() > 1 { matches } else { vec![] };
     }
+}
+
+/// A bucket is listed by its name.
+fn listed_key(t: &Target) -> &str {
+    if t.kind == Kind::Bucket { &t.bucket } else { &t.key }
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
 }
 
 fn scrolled(from: usize, key: Key) -> usize {
