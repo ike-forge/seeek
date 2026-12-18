@@ -68,13 +68,56 @@ impl Failure {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Head {
     pub bytes: Vec<u8>,
     pub total: u64,
     pub content_type: String,
     pub encoding: String,
     pub metadata: Vec<(String, String)>,
+    /// Empty for STANDARD.
+    pub class: String,
+    /// `x-amz-restore` as sent.
+    pub restore: String,
+    /// In an archive tier and not restored: `bytes` is empty.
+    pub archived: bool,
+    pub encryption: String,
+    pub kms_key: String,
+    pub bucket_key: bool,
+    pub lock: String,
+    pub retain_until: Option<i64>,
+    pub legal_hold: String,
+    pub tags: Vec<(String, String)>,
+    pub tags_failed: Option<Failure>,
+}
+
+/// GetObject and HeadObject name these fields alike.
+macro_rules! head_of {
+    ($out:expr) => {{
+        let out = &$out;
+        let name = |s: Option<&str>| text::clean(s.unwrap_or_default());
+        let mut metadata: Vec<(String, String)> =
+            out.metadata().into_iter().flatten().map(|(k, v)| (k.clone(), v.clone())).collect();
+        metadata.sort();
+        if let Some(v) = out.version_id() {
+            metadata.push(("version id".into(), v.into()));
+        }
+        Head {
+            total: unsigned(out.content_length()),
+            content_type: out.content_type().unwrap_or_default().into(),
+            encoding: out.content_encoding().unwrap_or_default().into(),
+            metadata,
+            class: name(out.storage_class().map(|c| c.as_str())),
+            restore: name(out.restore()),
+            encryption: name(out.server_side_encryption().map(|e| e.as_str())),
+            kms_key: name(out.ssekms_key_id()),
+            bucket_key: out.bucket_key_enabled() == Some(true),
+            lock: name(out.object_lock_mode().map(|m| m.as_str())),
+            retain_until: out.object_lock_retain_until_date().map(|t| t.secs()),
+            legal_hold: name(out.object_lock_legal_hold_status().map(|s| s.as_str())),
+            ..Head::default()
+        }
+    }};
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -339,7 +382,8 @@ impl Store {
         Ok(Page { entries, next: out.continuation_token().filter(|t| !t.is_empty()).map(str::to_owned) })
     }
 
-    /// The first `limit` bytes.
+    /// The first `limit` bytes. An archived object, which GetObject refuses,
+    /// comes back with its details and no bytes.
     pub async fn head(&self, bucket: &str, key: &str, size: u64, limit: u64) -> Result<Head, Failure> {
         loop {
             // A range on an empty object is a 416.
@@ -357,34 +401,74 @@ impl Store {
             let mut out = match sent {
                 Ok(out) => out,
                 Err(e) if self.redirected(bucket, &e) => continue,
+                Err(e) if e.code() == Some("InvalidObjectState") => return self.archived(bucket, key).await,
                 Err(e) => return Err(describe(&e)),
             };
-            let mut bytes = Vec::new();
-            // A server may ignore the range.
-            while (bytes.len() as u64) < limit {
-                match out.body.next().await {
-                    Some(chunk) => bytes.extend_from_slice(&chunk.map_err(|e| Failure::new(e.to_string()))?),
-                    None => break,
+            let mut head = head_of!(out);
+            head.total =
+                out.content_range().and_then(|r| r.rsplit('/').next()?.parse().ok()).unwrap_or(head.total);
+            let tagged = out.tag_count().is_some_and(|n| n > 0);
+            let body = async {
+                let mut bytes = Vec::new();
+                // A server may ignore the range.
+                while (bytes.len() as u64) < limit {
+                    match out.body.next().await {
+                        Some(chunk) => {
+                            bytes.extend_from_slice(&chunk.map_err(|e| Failure::new(e.to_string()))?)
+                        }
+                        None => break,
+                    }
                 }
+                bytes.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+                Ok::<_, Failure>(bytes)
+            };
+            let tags = async { if tagged { self.tags(bucket, key).await } else { Ok(vec![]) } };
+            let (bytes, tags) = tokio::join!(body, tags);
+            head.bytes = bytes?;
+            match tags {
+                Ok(tags) => head.tags = tags,
+                Err(e) => head.tags_failed = Some(e),
             }
-            bytes.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-            let total = out
-                .content_range()
-                .and_then(|r| r.rsplit('/').next()?.parse().ok())
-                .unwrap_or_else(|| unsigned(out.content_length()));
-            let mut metadata: Vec<(String, String)> =
-                out.metadata().into_iter().flatten().map(|(k, v)| (k.clone(), v.clone())).collect();
-            metadata.sort();
-            if let Some(v) = out.version_id() {
-                metadata.push(("version id".into(), v.into()));
+            return Ok(head);
+        }
+    }
+
+    async fn archived(&self, bucket: &str, key: &str) -> Result<Head, Failure> {
+        let out = self
+            .call(bucket, |c| c.head_object().bucket(bucket).key(key).set_request_payer(self.payer()).send())
+            .await?;
+        let mut head = head_of!(out);
+        head.archived = true;
+        // HeadObject carries no tag count; some servers refuse tags of an archived object too.
+        match self.tags(bucket, key).await {
+            Ok(tags) => head.tags = tags,
+            Err(e) if e.code == "InvalidObjectState" => {}
+            Err(e) => head.tags_failed = Some(e),
+        }
+        Ok(head)
+    }
+
+    async fn tags(&self, bucket: &str, key: &str) -> Result<Vec<(String, String)>, Failure> {
+        let out = self
+            .call(bucket, |c| {
+                c.get_object_tagging().bucket(bucket).key(key).set_request_payer(self.payer()).send()
+            })
+            .await?;
+        Ok(out.tag_set().iter().map(|t| (text::clean(t.key()), text::clean(t.value()))).collect())
+    }
+
+    /// Sends what `op` builds, again in the bucket's region if it moved.
+    pub(crate) async fn call<T, E, F>(&self, bucket: &str, op: impl Fn(Client) -> F) -> Result<T, Failure>
+    where
+        F: Future<Output = Result<T, SdkError<E, HttpResponse>>>,
+        E: ProvideErrorMetadata + std::error::Error + 'static,
+    {
+        loop {
+            match op(self.client(bucket).await?).await {
+                Ok(out) => return Ok(out),
+                Err(e) if self.redirected(bucket, &e) => {}
+                Err(e) => return Err(describe(&e)),
             }
-            return Ok(Head {
-                bytes,
-                total,
-                content_type: out.content_type().unwrap_or_default().into(),
-                encoding: out.content_encoding().unwrap_or_default().into(),
-                metadata,
-            });
         }
     }
 

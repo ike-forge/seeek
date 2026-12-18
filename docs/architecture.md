@@ -10,6 +10,7 @@ every result comes back as a `Msg`. `ui.rs` draws and decides nothing;
 | `config.rs` | layers, diagnostics, which credentials win |
 | `keys.rs` | the one key table |
 | `s3.rs` | AWS SDK: listing, ranged reads, download plans, downloads |
+| `bucket.rs` | a bucket's settings as Info rows |
 | `location.rs` | URIs, and the mapping of keys to local paths |
 | `preview.rs` | bytes to styled lines |
 | `stats.rs` | totals over listed objects |
@@ -34,10 +35,16 @@ every result comes back as a `Msg`. `ui.rs` draws and decides nothing;
   listings and previews a request id.
 - **Slides count frames, not time**: the runtime sends `Msg::Frame` every
   16 ms while one runs, so `app.rs` stays clock-free; `transition` 0 skips it.
+- **Bucket settings are read side by side**, one Get call each, and fail one
+  by one: a code meaning "never set" reads as `none`, a refusal as
+  `not allowed`, so a narrow IAM role still gets the rest.
 - **Info keeps totals, not keys**: distinct extensions are capped, so memory
   does not grow with the listing. One scan runs at a time.
 - **Previews are bounded and debounced**: `preview_bytes` from the start of the
   object, 120 ms after the cursor rests.
+  Its headers fill the Info tab; tags cost a GetObjectTagging only when the
+  tag count is not zero, and an archived object, which GetObject refuses, a
+  HeadObject.
 - **Object content and keys are hostile.** Text passes `text::clean` before it
   is drawn; keys pass `location::relative_path` before they become paths.
 - **Downloads go through a temporary sibling** renamed at the end; a drop guard

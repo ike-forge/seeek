@@ -38,13 +38,18 @@ seeek --config=./minio.toml
   bucket or the marked entries; `I` for the open location. It lists everything
   below, a request per 1000 keys, shows totals as they grow beside a spinner and
   stops when closed. Old versions and unfinished multipart uploads are not counted.
+  On a bucket it first lists its region, versioning, default encryption, object
+  lock, public access block, policy and lifecycle rules; `p` shows the policy.
+  A setting the credentials may not read says so in its row.
 - **Copy** (`y`): a menu of the S3 URI (`y` again), the `https://` URL, the
   ARN, the key, the name, the ETag or the version ID, a line per selected entry
   that has it. The version ID costs a HEAD request per object; `null` where the
   bucket keeps no versions.
 - **Preview**: Markdown, HTML, JSON, CSV and TSV rendered, source code
   highlighted, gzip looked into, a hex dump for the rest. `[` and `]` switch
-  between Preview, Raw and Info. A prefix shows its contents instead.
+  between Preview, Raw and Info. Info has the type, storage class and restore
+  state, encryption and KMS key, object lock and legal hold, tags and metadata;
+  an archived Glacier object shows only Info. A prefix shows its contents instead.
   `l` focuses it: a vim-like cursor (`h j k l w b e 0 $ g G`), `v` and `V` to
   select, `y` to copy, `/` to search as you type. It copies the text as shown:
   tabs are four spaces.

@@ -158,6 +158,17 @@ pub fn build(entry: &Entry, uri: &str, head: &Head, width: usize) -> Doc {
         }
     }
     let info = info(entry, uri, head);
+    if head.archived {
+        let class = if head.class.is_empty() { &entry.class } else { &head.class };
+        let mut rendered = vec![
+            vec![span(Role::warning, &format!("archived in {class}, no preview"))],
+            vec![span(Role::text_dim, "S3 serves it once restored; Info shows any restore.")],
+            vec![],
+        ];
+        let raw = rendered.clone();
+        rendered.extend(info.clone());
+        return Doc { rendered, raw, info, truncated: false, binary: true, fluid: false, width };
+    }
     let Some(body) = decode(bytes, truncated) else {
         let mut rendered = vec![
             vec![span(Role::warning, "binary data, no preview")],
@@ -182,20 +193,57 @@ pub fn build(entry: &Entry, uri: &str, head: &Head, width: usize) -> Doc {
 }
 
 fn info(entry: &Entry, uri: &str, head: &Head) -> Vec<Line> {
+    let mut encryption = head.encryption.clone();
+    if head.bucket_key {
+        encryption += ", bucket key";
+    }
+    let mut lock = head.lock.clone();
+    if let Some(until) = head.retain_until {
+        lock += &format!(" until {} UTC", text::date(until));
+    }
     let mut rows = vec![
         ("uri", uri.to_owned()),
         ("size", format!("{} ({} bytes)", text::size(head.total), head.total)),
         ("modified", entry.modified.map(|t| text::date(t) + " UTC").unwrap_or_default()),
         ("type", head.content_type.clone()),
         ("encoding", head.encoding.clone()),
-        ("storage class", entry.class.clone()),
+        ("storage class", if head.class.is_empty() { entry.class.clone() } else { head.class.clone() }),
+        (
+            "restore",
+            if head.archived && head.restore.is_empty() {
+                "not requested".into()
+            } else {
+                restore(&head.restore)
+            },
+        ),
         ("etag", entry.etag.trim_matches('"').to_owned()),
+        ("encryption", encryption),
+        ("kms key", head.kms_key.clone()),
+        ("lock", lock),
+        ("legal hold", head.legal_hold.clone()),
     ];
+    let tags = head.tags.iter().map(|(k, v)| format!("{k} = {v}"));
+    let failed =
+        head.tags_failed.iter().map(|e| if e.denied() { "not allowed".into() } else { e.message.clone() });
+    for (i, tag) in tags.chain(failed).enumerate() {
+        rows.push((if i == 0 { "tags" } else { "" }, tag));
+    }
     rows.extend(head.metadata.iter().map(|(k, v)| (k.as_str(), v.clone())));
     rows.into_iter()
         .filter(|r| !r.1.is_empty())
         .map(|(k, v)| vec![span(Role::text_dim, &format!("{k:<14} ")), span(Role::text, &v)])
         .collect()
+}
+
+/// `x-amz-restore`: `ongoing-request="true"`, or `"false"` with the expiry date.
+fn restore(header: &str) -> String {
+    if header.contains("ongoing-request=\"true\"") {
+        return "in progress".into();
+    }
+    match header.split_once("expiry-date=\"") {
+        Some((_, rest)) => format!("restored until {}", rest.trim_end_matches('"')),
+        None => header.to_owned(),
+    }
 }
 
 fn hex(bytes: &[u8]) -> Vec<Line> {
@@ -721,6 +769,7 @@ mod tests {
             content_type: String::new(),
             encoding: String::new(),
             metadata: vec![("owner".into(), "me".into())],
+            ..Head::default()
         };
         build(&entry, "s3://b/k", &head, 40)
     }
@@ -787,6 +836,50 @@ mod tests {
         assert_eq!(decode(b"caf\xe9", false).as_deref(), Some("café"));
         assert_eq!(decode(b"\xff\xfeh\0i\0", false).as_deref(), Some("hi"));
         assert_eq!(decode(b"\xef\xbb\xbfhi", false).as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn object_settings_are_listed() {
+        let entry = Entry {
+            kind: Kind::Object,
+            key: "k".into(),
+            name: "k".into(),
+            size: 0,
+            modified: None,
+            class: "GLACIER".into(),
+            etag: String::new(),
+        };
+        let head = Head {
+            archived: true,
+            encryption: "aws:kms".into(),
+            bucket_key: true,
+            lock: "GOVERNANCE".into(),
+            retain_until: Some(0),
+            tags: vec![("env".into(), "prod".into()), ("team".into(), "data".into())],
+            ..Head::default()
+        };
+        let d = build(&entry, "s3://b/k", &head, 40);
+        assert!(show(&d.rendered).starts_with("archived in GLACIER"), "{}", show(&d.rendered));
+        let info = show(&d.info);
+        for row in [
+            "storage class  GLACIER\n",
+            "restore        not requested\n",
+            "encryption     aws:kms, bucket key\n",
+            "lock           GOVERNANCE until 1970-01-01 00:00 UTC\n",
+            "tags           env = prod\n               team = data\n",
+        ] {
+            assert!(info.contains(row), "{row:?} in {info}");
+        }
+    }
+
+    #[test]
+    fn restores_read_as_state_and_expiry() {
+        assert_eq!(restore(r#"ongoing-request="true""#), "in progress");
+        assert_eq!(
+            restore(r#"ongoing-request="false", expiry-date="Fri, 25 Dec 2026 10:31:09 GMT""#),
+            "restored until Fri, 25 Dec 2026 10:31:09 GMT"
+        );
+        assert_eq!(restore(""), "");
     }
 
     #[test]

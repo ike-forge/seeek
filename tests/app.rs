@@ -89,6 +89,7 @@ fn run(app: &mut App, fx: Vec<Effect>) {
                     content_type: String::new(),
                     encoding: String::new(),
                     metadata: vec![],
+                    ..Head::default()
                 });
                 let doc = preview::build(&entry, "s3://b/k", &head, width);
                 app.update(Msg::Previewed { epoch, request, result: Ok((head, doc)) })
@@ -704,6 +705,7 @@ fn binary(a: &mut App) {
         content_type: String::new(),
         encoding: String::new(),
         metadata: vec![],
+        ..Head::default()
     });
     let doc = preview::build(&entry, "s3://b/k", &head, width);
     a.update(Msg::Previewed { epoch, request, result: Ok((head, doc)) });

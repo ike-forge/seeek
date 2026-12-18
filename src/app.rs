@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use ratatui::layout::Rect;
 
+use crate::bucket::{self, Bucket};
 use crate::config::{Choice, Config, Connection, Credentials};
 use crate::fuzzy::Fuzzy;
 use crate::keys::{Action, Key, Keymap, SPECS, Spec, spec_of};
@@ -142,10 +143,18 @@ pub struct Info {
     pub scan: Scan,
     pub stats: Stats,
     pub scroll: usize,
+    /// A lone bucket's settings, empty while `reading`.
+    pub bucket: Option<Bucket>,
+    pub reading: bool,
+    /// Shows the bucket policy instead.
+    pub policy: bool,
 }
 
 impl Info {
     pub fn state(&self) -> String {
+        if self.policy {
+            return "bucket policy".into();
+        }
         match &self.scan {
             Scan::Running => "counting, totals so far".into(),
             Scan::Done => "complete".into(),
@@ -154,10 +163,27 @@ impl Info {
     }
 
     pub fn rows(&self) -> Vec<(String, String)> {
-        self.stats.report()
+        let Some(bucket) = &self.bucket else {
+            return self.stats.report();
+        };
+        if self.policy {
+            return bucket.policy.iter().map(|l| (String::new(), l.clone())).collect();
+        }
+        let mut out =
+            if self.reading { vec![("settings".into(), "reading".into())] } else { bucket.rows.clone() };
+        out.push((String::new(), String::new()));
+        out.extend(self.stats.report());
+        out
+    }
+
+    pub fn has_policy(&self) -> bool {
+        self.bucket.as_ref().is_some_and(|b| !b.policy.is_empty())
     }
 
     fn text(&self) -> String {
+        if self.policy {
+            return self.bucket.as_ref().map(|b| b.policy.join("\n") + "\n").unwrap_or_default();
+        }
         let mut out = format!("{}\n{}\n", self.subject, self.state());
         for (label, value) in self.rows() {
             out += format!("{label:<14} {value}").trim_end();
@@ -405,6 +431,10 @@ pub enum Msg {
         stats: Box<Stats>,
         scan: Scan,
     },
+    Described {
+        id: u64,
+        bucket: Box<Bucket>,
+    },
     Profiles {
         epoch: u64,
         names: Vec<String>,
@@ -482,6 +512,12 @@ pub enum Effect {
         stats: Box<Stats>,
     },
     StopMeasure,
+    /// Reads a bucket's settings.
+    Describe {
+        epoch: u64,
+        id: u64,
+        bucket: String,
+    },
     Profiles {
         epoch: u64,
         conn: Connection,
@@ -1418,6 +1454,10 @@ impl App {
     }
 
     fn info(&mut self, targets: Vec<Target>, fx: &mut Vec<Effect>) {
+        let lone = match targets.as_slice() {
+            [one] if one.kind == Kind::Bucket => Some(one.bucket.clone()),
+            _ => None,
+        };
         let subject = match targets.as_slice() {
             [one] => one.uri(),
             many => format!("{} entries of {}", many.len(), self.at.uri()),
@@ -1441,8 +1481,34 @@ impl App {
             fx.push(Effect::Measure { epoch: self.epoch, id, targets, stats: Box::new(stats.clone()) });
             Scan::Running
         };
-        let info = Info { id, subject: text::clean(&subject), scan, stats, scroll: 0 };
+        let mut info = Info {
+            id,
+            subject: text::clean(&subject),
+            scan,
+            stats,
+            scroll: 0,
+            bucket: None,
+            reading: false,
+            policy: false,
+        };
+        if let Some(bucket) = lone {
+            for command in bucket::COMMANDS {
+                self.aws(format!("s3api {command} --bucket {}", shell(&bucket)));
+            }
+            fx.push(Effect::Describe { epoch: self.epoch, id, bucket });
+            info.bucket = Some(Bucket::default());
+            info.reading = true;
+        }
         self.overlay = Some(Overlay::Info(Box::new(info)));
+    }
+
+    fn described(&mut self, id: u64, bucket: Bucket) {
+        if let Some(Overlay::Info(info)) = &mut self.overlay
+            && info.id == id
+        {
+            info.bucket = Some(bucket);
+            info.reading = false;
+        }
     }
 
     fn measured(&mut self, id: u64, stats: Stats, scan: Scan) {
@@ -1861,7 +1927,28 @@ impl App {
             },
             Overlay::Info(info) if key == Key::Char('y') => {
                 fx.push(Effect::Yank(info.text()));
-                self.say(Tone::Success, "copied the summary");
+                self.say(Tone::Success, if info.policy { "copied the policy" } else { "copied the summary" });
+            }
+            Overlay::Info(info) if info.policy => match key {
+                Key::Enter => {
+                    fx.push(Effect::StopMeasure);
+                    return;
+                }
+                Key::Esc | Key::Char('q' | 'p') => {
+                    info.policy = false;
+                    info.scroll = 0;
+                }
+                _ => info.scroll = scrolled(info.scroll, key),
+            },
+            Overlay::Info(info) if key == Key::Char('p') && info.bucket.is_some() => {
+                if info.has_policy() {
+                    info.policy = true;
+                    info.scroll = 0;
+                } else if info.reading {
+                    self.say(Tone::Info, "still reading the bucket's settings");
+                } else {
+                    self.say(Tone::Info, "no policy to show");
+                }
             }
             Overlay::Info(info) => match key {
                 Key::Esc | Key::Enter | Key::Char('q') => {
@@ -2132,6 +2219,10 @@ impl App {
             Overlay::Copy { .. } => &[(Key::Enter, "Copy")],
             Overlay::ReadOnly => &[(Key::Enter, "Close")],
             Overlay::Quit => &[(Key::Enter, "Stay"), (Key::Char('y'), "Quit")],
+            Overlay::Info(i) if i.policy => &[(Key::Esc, "Back"), (Key::Char('y'), "Copy")],
+            Overlay::Info(i) if i.has_policy() => {
+                &[(Key::Enter, "Close"), (Key::Char('y'), "Copy"), (Key::Char('p'), "Policy")]
+            }
             Overlay::Info(_) => &[(Key::Enter, "Close"), (Key::Char('y'), "Copy")],
             Overlay::Log { .. } => &[(Key::Char('y'), "Copy")],
             Overlay::Diagnostics { .. } => &[(Key::Enter, "Continue")],
@@ -2146,7 +2237,9 @@ impl App {
                 Key::Enter if self.config.get("glyphs") == "ascii" => "enter",
                 Key::Enter => "⏎",
                 Key::Tab => "tab",
+                Key::Esc => "esc",
                 Key::Char('/') => "/",
+                Key::Char('p') => "p",
                 _ => "y",
             };
             let width = u16::try_from(text::width(glyph) + name.len() + 3).unwrap_or(0);
@@ -2357,6 +2450,7 @@ impl App {
             }
             Msg::RemoveDone { job, result } => self.removed(job, result, &mut fx),
             Msg::Measured { id, stats, scan } => self.measured(id, *stats, scan),
+            Msg::Described { id, bucket } => self.described(id, *bucket),
             Msg::Profiles { epoch, names } if epoch == self.epoch => self.profiles = names,
             Msg::Completed { input: asked, matches } => self.completed(&asked, matches),
             Msg::Versions(result) => self.versions(result, &mut fx),

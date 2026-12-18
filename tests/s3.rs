@@ -50,7 +50,7 @@ async fn lists_buckets_prefixes_and_pages() {
     let root = s.list(&Location::default(), None).await.unwrap();
     let mut names: Vec<_> = root.entries.iter().map(|e| e.key.as_str()).collect();
     names.sort_unstable();
-    assert_eq!(names, ["bulk", "docs", "empty", "versions"]);
+    assert_eq!(names, ["bulk", "docs", "empty", "vault", "versions"]);
 
     let reports = s.list(&Location::parse("docs/reports"), None).await.unwrap();
     let names: Vec<_> = reports.entries.iter().map(|e| e.name.as_str()).collect();
@@ -117,6 +117,84 @@ async fn a_preview_reads_only_the_head() {
     assert_eq!(head.metadata, [("owner".to_owned(), "fixture".to_owned())]);
     assert!(s.head("docs", "empty.txt", 0, 4096).await.unwrap().bytes.is_empty());
     assert_eq!(s.head("docs", "nope", 1, 10).await.unwrap_err().code, "NoSuchKey");
+}
+
+#[tokio::test]
+async fn a_preview_carries_the_object_settings() {
+    let s = store();
+    let tagged = s.head("vault", "tagged.txt", 7, 4096).await.unwrap();
+    assert_eq!(tagged.bytes, b"tagged\n");
+    let tags = [("env".to_owned(), "prod".to_owned()), ("team".to_owned(), "data".to_owned())];
+    assert_eq!(tagged.tags, tags);
+    assert_eq!((tagged.encryption.as_str(), tagged.bucket_key), ("aws:kms", true));
+    assert!(tagged.kms_key.ends_with("key/fixture"));
+
+    let locked = s.head("vault", "locked.txt", 7, 4096).await.unwrap();
+    assert_eq!((locked.lock.as_str(), locked.legal_hold.as_str()), ("GOVERNANCE", "ON"));
+    assert_eq!(locked.retain_until, Some(4_070_908_800));
+
+    let cold = s.head("vault", "cold.txt", 5, 4096).await.unwrap();
+    assert!(cold.archived && cold.bytes.is_empty() && cold.restore.is_empty());
+    assert!(cold.tags_failed.is_none());
+    assert_eq!((cold.class.as_str(), cold.total), ("GLACIER", 5));
+
+    let thawed = s.head("vault", "thawed.txt", 7, 4096).await.unwrap();
+    assert!(!thawed.archived && thawed.restore.contains("ongoing-request=\"false\""));
+}
+
+#[tokio::test]
+async fn bucket_settings_read_each_on_its_own() {
+    let s = store();
+    let vault = s.bucket("vault").await;
+    let rows: Vec<String> = vault.rows.iter().map(|(k, v)| format!("{k:<14} {v}")).collect();
+    let key = "arn:aws:kms:us-east-1:123456789012:key/fixture";
+    assert_eq!(
+        rows,
+        [
+            "region         us-east-1".to_owned(),
+            "versioning     enabled".into(),
+            "encryption     aws:kms, bucket key".into(),
+            format!("kms key        {key}"),
+            "object lock    on, GOVERNANCE for 30 days by default".into(),
+            "public access  block public ACLs: on".into(),
+            "               ignore public ACLs: on".into(),
+            "               block public policy: off".into(),
+            "               restrict public buckets: off".into(),
+            "policy         2 statements".into(),
+            "lifecycle      archive logs (enabled, prefix logs/)".into(),
+            "                 to GLACIER after 30 days".into(),
+            "                 expires after 365 days".into(),
+            "               tidy (disabled)".into(),
+            "                 old versions expire after 90 days".into(),
+            "                 aborts uploads after 7 days".into(),
+        ]
+    );
+    assert_eq!(vault.policy.first().map(String::as_str), Some("{"));
+    assert!(vault.policy.iter().any(|l| l.contains(r#""Sid": "PublicRead""#)));
+
+    let docs = s.bucket("docs").await;
+    let values: Vec<&str> = docs.rows.iter().map(|(_, v)| v.as_str()).collect();
+    assert_eq!(values, ["us-east-1", "never enabled", "none", "none", "none", "none", "none"]);
+    assert!(docs.policy.is_empty());
+}
+
+#[tokio::test]
+async fn info_on_a_bucket_shows_its_settings_and_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::new("", dir.path());
+    s.until(|a| a.visible.len() == 5).await;
+    s.keys("Gki");
+    s.until(|a| matches!(&a.overlay, Some(Overlay::Info(i)) if !i.reading)).await;
+    let Some(Overlay::Info(info)) = &s.app.overlay else { panic!() };
+    assert_eq!(info.rows()[0], ("region".into(), "us-east-1".into()));
+    s.keys("p");
+    let Some(Overlay::Info(info)) = &s.app.overlay else { panic!() };
+    assert!(info.policy && info.rows()[0].1 == "{");
+    s.keys("q");
+    let Some(Overlay::Info(info)) = &s.app.overlay else { panic!() };
+    assert!(!info.policy, "q leaves the policy, not the dialog");
+    s.keys("\n");
+    assert!(s.app.overlay.is_none());
 }
 
 #[tokio::test]
