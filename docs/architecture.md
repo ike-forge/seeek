@@ -35,6 +35,9 @@ every result comes back as a `Msg`. `ui.rs` draws and decides nothing;
   does not grow with the listing. One scan runs at a time.
 - **Previews are bounded and debounced**: `preview_bytes` from the start of the
   object, 120 ms after the cursor rests.
+  Its headers fill the Info tab; tags cost a GetObjectTagging only when the
+  tag count is not zero, and an archived object, which GetObject refuses, a
+  HeadObject.
 - **Object content and keys are hostile.** Text passes `text::clean` before it
   is drawn; keys pass `location::relative_path` before they become paths.
 - **Downloads go through a temporary sibling** renamed at the end; a drop guard

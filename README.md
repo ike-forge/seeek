@@ -40,7 +40,9 @@ seeek --config=./minio.toml
   stops when closed. Old versions and unfinished multipart uploads are not counted.
 - **Preview**: Markdown, HTML, JSON, CSV and TSV rendered, source code
   highlighted, gzip looked into, a hex dump for the rest. `[` and `]` switch
-  between Preview, Raw and Info. A prefix shows its contents instead.
+  between Preview, Raw and Info. Info has the type, storage class and restore
+  state, encryption and KMS key, object lock and legal hold, tags and metadata;
+  an archived Glacier object shows only Info. A prefix shows its contents instead.
   `l` focuses it: a vim-like cursor (`h j k l w b e 0 $ g G`), `v` and `V` to
   select, `y` to copy, `/` to search as you type. It copies the text as shown:
   tabs are four spaces.

@@ -44,4 +44,84 @@ put("evil//double.txt", "double\n")
 put("large.bin", os.urandom(20 * 1024 * 1024))
 for i in range(2500):
     put(f"item-{i:05}.txt", f"item {i}\n", "text/plain", "bulk")
+
+# Every bucket and object setting Info shows.
+KEY = "arn:aws:kms:us-east-1:123456789012:key/fixture"
+s3.create_bucket(Bucket="vault", ObjectLockEnabledForBucket=True)
+s3.put_object_lock_configuration(
+    Bucket="vault",
+    ObjectLockConfiguration={
+        "ObjectLockEnabled": "Enabled",
+        "Rule": {"DefaultRetention": {"Mode": "GOVERNANCE", "Days": 30}},
+    },
+)
+s3.put_bucket_encryption(
+    Bucket="vault",
+    ServerSideEncryptionConfiguration={
+        "Rules": [
+            {
+                "ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "aws:kms", "KMSMasterKeyID": KEY},
+                "BucketKeyEnabled": True,
+            }
+        ]
+    },
+)
+s3.put_bucket_lifecycle_configuration(
+    Bucket="vault",
+    LifecycleConfiguration={
+        "Rules": [
+            {
+                "ID": "archive logs",
+                "Status": "Enabled",
+                "Filter": {"Prefix": "logs/"},
+                "Transitions": [{"Days": 30, "StorageClass": "GLACIER"}],
+                "Expiration": {"Days": 365},
+            },
+            {
+                "ID": "tidy",
+                "Status": "Disabled",
+                "Filter": {"Prefix": ""},
+                "NoncurrentVersionExpiration": {"NoncurrentDays": 90},
+                "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 7},
+            },
+        ]
+    },
+)
+s3.put_bucket_policy(
+    Bucket="vault",
+    Policy='{"Version":"2012-10-17","Statement":['
+    '{"Sid":"PublicRead","Effect":"Allow","Principal":"*","Action":"s3:GetObject",'
+    '"Resource":"arn:aws:s3:::vault/public/*"},'
+    '{"Sid":"KeepBucket","Effect":"Deny","Principal":"*","Action":"s3:DeleteBucket",'
+    '"Resource":"arn:aws:s3:::vault"}]}',
+)
+s3.put_public_access_block(
+    Bucket="vault",
+    PublicAccessBlockConfiguration={
+        "BlockPublicAcls": True,
+        "IgnorePublicAcls": True,
+        "BlockPublicPolicy": False,
+        "RestrictPublicBuckets": False,
+    },
+)
+s3.put_object(
+    Bucket="vault",
+    Key="tagged.txt",
+    Body="tagged\n",
+    Tagging="env=prod&team=data",
+    ServerSideEncryption="aws:kms",
+    SSEKMSKeyId=KEY,
+    BucketKeyEnabled=True,
+)
+s3.put_object(
+    Bucket="vault",
+    Key="locked.txt",
+    Body="locked\n",
+    ObjectLockMode="GOVERNANCE",
+    ObjectLockRetainUntilDate="2099-01-01T00:00:00Z",
+    ObjectLockLegalHoldStatus="ON",
+)
+s3.put_object(Bucket="vault", Key="cold.txt", Body="cold\n", StorageClass="GLACIER")
+s3.put_object(Bucket="vault", Key="thawed.txt", Body="thawed\n", StorageClass="GLACIER")
+s3.restore_object(Bucket="vault", Key="thawed.txt", RestoreRequest={"Days": 7})
 print("seeded", ENDPOINT)

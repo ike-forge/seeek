@@ -50,7 +50,7 @@ async fn lists_buckets_prefixes_and_pages() {
     let root = s.list(&Location::default(), None).await.unwrap();
     let mut names: Vec<_> = root.entries.iter().map(|e| e.key.as_str()).collect();
     names.sort_unstable();
-    assert_eq!(names, ["bulk", "docs", "empty"]);
+    assert_eq!(names, ["bulk", "docs", "empty", "vault"]);
 
     let reports = s.list(&Location::parse("docs/reports"), None).await.unwrap();
     let names: Vec<_> = reports.entries.iter().map(|e| e.name.as_str()).collect();
@@ -96,6 +96,28 @@ async fn a_preview_reads_only_the_head() {
     assert_eq!(head.metadata, [("owner".to_owned(), "fixture".to_owned())]);
     assert!(s.head("docs", "empty.txt", 0, 4096).await.unwrap().bytes.is_empty());
     assert_eq!(s.head("docs", "nope", 1, 10).await.unwrap_err().code, "NoSuchKey");
+}
+
+#[tokio::test]
+async fn a_preview_carries_the_object_settings() {
+    let s = store();
+    let tagged = s.head("vault", "tagged.txt", 7, 4096).await.unwrap();
+    assert_eq!(tagged.bytes, b"tagged\n");
+    let tags = [("env".to_owned(), "prod".to_owned()), ("team".to_owned(), "data".to_owned())];
+    assert_eq!(tagged.tags, tags);
+    assert_eq!((tagged.encryption.as_str(), tagged.bucket_key), ("aws:kms", true));
+    assert!(tagged.kms_key.ends_with("key/fixture"));
+
+    let locked = s.head("vault", "locked.txt", 7, 4096).await.unwrap();
+    assert_eq!((locked.lock.as_str(), locked.legal_hold.as_str()), ("GOVERNANCE", "ON"));
+    assert_eq!(locked.retain_until, Some(4_070_908_800));
+
+    let cold = s.head("vault", "cold.txt", 5, 4096).await.unwrap();
+    assert!(cold.archived && cold.bytes.is_empty() && cold.restore.is_empty());
+    assert_eq!((cold.class.as_str(), cold.total), ("GLACIER", 5));
+
+    let thawed = s.head("vault", "thawed.txt", 7, 4096).await.unwrap();
+    assert!(!thawed.archived && thawed.restore.contains("ongoing-request=\"false\""));
 }
 
 #[tokio::test]
