@@ -13,7 +13,7 @@ twice.
 | `d` | delete the entry or marks; asks `y`/`n`, defaulting to no; on a read-only connection, says so instead | vim, LazyGit |
 | `i` `I` | statistics of the entry or marks / of the open location | free (IntelliJ's `ctrl-i` arrives as `Tab`); shifted is the stronger variant |
 | `p` | in Info on a bucket: its policy; `Esc` goes back | free; a dialog button, like `y` there |
-| `y` | open the copy menu: `y` URI, `u` URL, `a` ARN, `p` key, `n` name, `e` ETag, `v` version ID; in the log, the line; in the preview, the selection, else the line. Spends marks and range, flashes what it took; a zoomed preview hides the rows, so it toasts there | vim, LazyGit's copy menu; `yy` keeps the URI one key away |
+| `y` | open the copy menu: `y` URI, `u` URL, `a` ARN, `p` key, `n` name, `e` ETag, `v` version ID, `s` presigned URL, `h` `l` its lifetime; in the log, the line; in the preview, the selection, else the line. Spends marks and range, flashes what it took; a zoomed preview hides the rows, so it toasts there | vim, LazyGit's copy menu; `yy` keeps the URI one key away |
 | `/` | filter the list (fuzzy: `scor nvi` keeps `scoring-nvidia-…`, the matched letters lit), search the pickers, and the preview incrementally | vim |
 | `F` | find: every folder and object below the open location, one row each, the query matched against the path. `h` or `Esc` goes back; `F` there again shows the same results | free; the stronger `/`, whose own shift is the palette's `?` |
 | `n` `N` | next / previous match | vim |

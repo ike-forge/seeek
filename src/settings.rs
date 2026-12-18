@@ -145,6 +145,13 @@ pub const SETTINGS: &[Setting] = &[
         App,
         "rows F keeps; the search stops there and says so",
     ),
+    set(
+        "presign_ttl",
+        Choice(&["15m", "1h", "12h", "1d", "7d"]),
+        "1h",
+        App,
+        "15m, 1h, 12h, 1d or 7d; how long a copied presigned URL works",
+    ),
     set("sort", Choice(&["name", "size", "modified"]), "name", App, "name, size or modified"),
     set("reverse", Bool, "false", App, "reverse the sort"),
     set("wrap", Bool, "true", App, "wrap long preview lines"),

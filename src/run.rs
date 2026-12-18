@@ -252,6 +252,15 @@ impl Runtime {
                     let _ = tx.send(Msg::Versions(result));
                 });
             }
+            Effect::Presign { epoch, targets, secs } => {
+                let Some(store) = self.stores.get(&epoch).cloned() else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let result = store.presign(&targets, Duration::from_secs(secs)).await;
+                    let _ = tx.send(Msg::Presigned(result));
+                });
+            }
             Effect::Yank(text) => {
                 let _ = execute!(stdout(), CopyToClipboard::to_clipboard_from(&text));
                 clipboard::hand_off(&text);

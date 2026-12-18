@@ -31,6 +31,9 @@ every result comes back as a `Msg`. `ui.rs` draws and decides nothing;
 - **A copied URL is built, not asked for**: virtual-hosted unless path style
   is set or the bucket has a dot, as the console shows it. Version IDs are the
   one copy that sends requests: a HEAD per object, eight at a time.
+- **Presigned URLs are signed with one resolution of the credentials**, held
+  as static keys for the signing, so their expiry is the URLs' and a shorter
+  life than asked for can be reported. Only GET: seeek grants no writes.
 - **Stale results are dropped by number.** Connections carry an epoch,
   listings and previews a request id.
 - **Slides count frames, not time**: the runtime sends `Msg::Frame` every

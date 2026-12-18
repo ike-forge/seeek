@@ -7,13 +7,13 @@ use std::sync::Arc;
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use seeek::app::{App, Boot, Effect, Focus, Mouse, Msg, Overlay, Scan, start};
+use seeek::app::{App, Boot, Effect, Focus, Mouse, Msg, Overlay, Scan, Tone, start};
 use seeek::config::{Config, Sources};
 use seeek::keys::{Action, Key, SPECS};
 use seeek::location::Location;
 use seeek::pager::Pos;
 use seeek::preview;
-use seeek::s3::{Entry, Failure, Head, Kind, Page, Plan, Removal};
+use seeek::s3::{Entry, Failure, Head, Kind, Page, Plan, Presigned, Removal};
 use seeek::theme::Depth;
 
 fn entry(kind: Kind, key: &str, size: u64) -> Entry {
@@ -948,4 +948,45 @@ fn version_ids_are_read_for_the_selected_objects() {
     assert_eq!(keys, ["a.md", "b.txt"]);
     let fx = a.update(Msg::Versions(Ok(vec!["v1".into(), "null".into()])));
     assert!(matches!(&fx[..], [Effect::Yank(text)] if text == "v1\nnull"));
+}
+
+#[test]
+fn presigned_urls_are_signed_for_the_chosen_time_and_warn_when_cut() {
+    let mut a = sized(&[("presign_ttl", "12h")], (120, 30), Depth::True);
+    keys(&mut a, "Vjj");
+    keys(&mut a, "y");
+    assert!(frame(&a).contains("valid ‹ 12h ›"), "{}", frame(&a));
+    let fx = keys(&mut a, "lls");
+    let Some(Effect::Presign { targets, secs, .. }) = fx.iter().find(|e| matches!(e, Effect::Presign { .. }))
+    else {
+        panic!("{fx:?}")
+    };
+    assert_eq!(*secs, 604_800, "stops at a week");
+    assert_eq!(targets.iter().map(|t| t.key.as_str()).collect::<Vec<_>>(), ["a.md", "b.txt"]);
+
+    let urls = vec!["https://a".into(), "https://b".into()];
+    let fx = a.update(Msg::Presigned(Ok(Presigned { urls: urls.clone(), cut: None })));
+    assert!(matches!(&fx[..], [Effect::Yank(text)] if *text == "https://a\nhttps://b"));
+    assert_eq!(a.toast.as_ref().unwrap().text, "copied 2 presigned URLs, valid 7d");
+    a.update(Msg::Presigned(Ok(Presigned { urls, cut: Some(1500) })));
+    let toast = a.toast.as_ref().unwrap();
+    assert_eq!(toast.text, "copied 2 presigned URLs, valid 25m only: the credentials expire then");
+    assert_eq!(toast.tone, Tone::Warning);
+
+    keys(&mut a, "yhhhhh");
+    assert_eq!(a.ttl().0, "15m");
+}
+
+#[test]
+fn prefixes_and_anonymous_connections_get_no_presigned_url() {
+    let mut a = app();
+    let fx = keys(&mut a, "ys");
+    assert!(!fx.iter().any(|e| matches!(e, Effect::Presign { .. })));
+    assert!(matches!(a.overlay, Some(Overlay::Copy { .. })), "a prefix has none");
+
+    let mut a = sized(&[("anonymous", "true")], (120, 30), Depth::True);
+    keys(&mut a, "y");
+    assert!(frame(&a).contains("an anonymous connection cannot sign"));
+    let fx = keys(&mut a, "s");
+    assert!(!fx.iter().any(|e| matches!(e, Effect::Presign { .. })));
 }
