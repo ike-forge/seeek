@@ -14,7 +14,7 @@ use crate::layout;
 use crate::location::Location;
 use crate::pager::{self, Pager, Select, Word};
 use crate::preview::{Doc, Tab};
-use crate::s3::{Entry, Failure, Head, Kind, Page, Plan, Removal, Target};
+use crate::s3::{Entry, Failure, Head, Kind, Page, Plan, Presigned, Removal, Target};
 use crate::stats::Stats;
 use crate::text::{self, Input, shell};
 use crate::theme::{Depth, Ground, Theme, hex};
@@ -328,6 +328,11 @@ impl Picker {
     }
 }
 
+/// How long a presigned URL works: the `presign_ttl` choices, in seconds. A
+/// week is SigV4's limit.
+pub const TTLS: [(&str, u64); 5] =
+    [("15m", 900), ("1h", 3600), ("12h", 43_200), ("1d", 86_400), ("7d", 604_800)];
+
 /// What the copy menu offers, in its order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
@@ -338,11 +343,12 @@ pub enum Field {
     Name,
     Etag,
     Version,
+    Presigned,
 }
 
 impl Field {
-    pub const ALL: [Self; 7] =
-        [Self::Uri, Self::Url, Self::Arn, Self::Path, Self::Name, Self::Etag, Self::Version];
+    pub const ALL: [Self; 8] =
+        [Self::Uri, Self::Url, Self::Arn, Self::Path, Self::Name, Self::Etag, Self::Version, Self::Presigned];
 
     /// `y` first, so `yy` copies the URI as before.
     pub fn key(self) -> char {
@@ -354,6 +360,7 @@ impl Field {
             Self::Name => 'n',
             Self::Etag => 'e',
             Self::Version => 'v',
+            Self::Presigned => 's',
         }
     }
 
@@ -366,6 +373,7 @@ impl Field {
             Self::Name => "name",
             Self::Etag => "ETag",
             Self::Version => "version ID",
+            Self::Presigned => "presigned URL",
         }
     }
 
@@ -373,8 +381,13 @@ impl Field {
         match self {
             Self::Uri | Self::Url | Self::Arn | Self::Name => true,
             Self::Path => kind != Kind::Bucket,
-            Self::Etag | Self::Version => kind == Kind::Object,
+            Self::Etag | Self::Version | Self::Presigned => kind == Kind::Object,
         }
+    }
+
+    /// Copied once the runtime answers, not from what is listed.
+    pub fn asks(self) -> bool {
+        matches!(self, Self::Version | Self::Presigned)
     }
 
     /// Why it is greyed out when nothing selected has it.
@@ -540,6 +553,7 @@ pub enum Msg {
     },
     /// In the order asked for.
     Versions(Result<Vec<String>, Failure>),
+    Presigned(Result<Presigned, Failure>),
     Note(Tone, String),
 }
 
@@ -630,6 +644,12 @@ pub enum Effect {
         epoch: u64,
         targets: Vec<Target>,
     },
+    /// Signs GET URLs valid for `secs`, then answers [`Msg::Presigned`].
+    Presign {
+        epoch: u64,
+        targets: Vec<Target>,
+        secs: u64,
+    },
     Yank(String),
     /// Ends the flash of this id. A timer: the shared tick is too coarse.
     Flash(u64),
@@ -681,6 +701,8 @@ pub struct App {
     cache: Vec<Preview>,
     pub tab: Tab,
     pub wrap: bool,
+    /// Index into [`TTLS`]; `h` `l` in the copy menu change it for the session.
+    pub ttl: usize,
     pub zoom: bool,
     pub pager: Pager,
     pub search: Input,
@@ -732,6 +754,7 @@ pub fn start(boot: Boot) -> (App, Vec<Effect>) {
         sort: Sort::parse(config.get("sort")),
         reverse: config.on("reverse"),
         wrap: config.on("wrap"),
+        ttl: TTLS.iter().position(|(name, _)| *name == config.get("presign_ttl")).unwrap_or(1),
         conn: conn.clone(),
         config,
         keymap,
@@ -912,7 +935,7 @@ impl App {
                 let entry = self.listing()?.entries.iter().find(|e| e.key == target.key)?;
                 Some(entry.etag.trim_matches('"').to_owned()).filter(|e| !e.is_empty())
             }
-            Field::Version => None,
+            Field::Version | Field::Presigned => None,
         }
     }
 
@@ -923,11 +946,22 @@ impl App {
         let kept: Vec<Target> = targets.iter().filter(|t| field.applies(t.kind)).cloned().collect();
         let lines: Vec<String> = kept.iter().filter_map(|t| self.copy_value(field, t)).collect();
         let (label, n) = (field.label(), kept.len());
-        if kept.is_empty() || (field != Field::Version && lines.is_empty()) {
+        if kept.is_empty() || (!field.asks() && lines.is_empty()) {
             self.say(Tone::Info, format!("nothing selected has a {label}"));
             return false;
         }
-        if field == Field::Version {
+        if field == Field::Presigned && self.conn.credentials == Credentials::Anonymous {
+            self.say(Tone::Info, "an anonymous connection cannot sign");
+            return false;
+        }
+        if field == Field::Presigned {
+            let secs = self.ttl().1;
+            for t in &kept {
+                self.aws(format!("s3 presign {} --expires-in {secs}", shell(&t.uri())));
+            }
+            fx.push(Effect::Presign { epoch: self.epoch, targets: kept.clone(), secs });
+            self.say(Tone::Info, format!("signing {n} {label}{}", plural(n)));
+        } else if field == Field::Version {
             for t in &kept {
                 self.aws(format!("s3api head-object --bucket {} --key {}", shell(&t.bucket), shell(&t.key)));
             }
@@ -961,6 +995,29 @@ impl App {
             }
             Err(e) => self.say(Tone::Error, format!("cannot read version IDs: {}", e.message)),
         }
+    }
+
+    fn presigned(&mut self, result: Result<Presigned, Failure>, fx: &mut Vec<Effect>) {
+        match result {
+            Ok(Presigned { urls, cut }) => {
+                let n = urls.len();
+                fx.push(Effect::Yank(urls.join("\n")));
+                let copied = format!("copied {n} presigned URL{}", plural(n));
+                match cut {
+                    Some(left) => self.say(
+                        Tone::Warning,
+                        format!("{copied}, valid {} only: the credentials expire then", text::span(left)),
+                    ),
+                    None => self.say(Tone::Success, format!("{copied}, valid {}", self.ttl().0)),
+                }
+            }
+            Err(e) => self.say(Tone::Error, format!("cannot presign: {}", e.message)),
+        }
+    }
+
+    /// The presigned URLs' lifetime as named and in seconds.
+    pub fn ttl(&self) -> (&'static str, u64) {
+        TTLS[self.ttl.min(TTLS.len() - 1)]
     }
 
     fn yank_text(&mut self, fx: &mut Vec<Effect>) {
@@ -2135,6 +2192,17 @@ impl App {
                         *cursor = cursor.saturating_sub(1);
                         None
                     }
+                    // On the presigned row, wherever the cursor was, to show what changed.
+                    Key::Char('h' | 'l') | Key::Left | Key::Right => {
+                        let longer = matches!(key, Key::Char('l') | Key::Right);
+                        self.ttl = if longer {
+                            (self.ttl + 1).min(TTLS.len() - 1)
+                        } else {
+                            self.ttl.saturating_sub(1)
+                        };
+                        *cursor = Field::ALL.len() - 1;
+                        None
+                    }
                     Key::Char(c) => Field::ALL.iter().copied().find(|f| f.key() == c),
                     _ => {
                         *cursor = step(*cursor, Field::ALL.len());
@@ -2694,6 +2762,7 @@ impl App {
             Msg::Profiles { epoch, names } if epoch == self.epoch => self.profiles = names,
             Msg::Completed { input: asked, matches } => self.completed(&asked, matches),
             Msg::Versions(result) => self.versions(result, &mut fx),
+            Msg::Presigned(result) => self.presigned(result, &mut fx),
             Msg::Note(tone, text) => self.say(tone, text),
             _ => {}
         }

@@ -50,6 +50,16 @@ pub fn size(bytes: u64) -> String {
     }
 }
 
+/// In its largest whole unit, rounded down: `23m`, `6d`.
+pub fn span(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m", secs / 60),
+        3600..86_400 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86_400),
+    }
+}
+
 /// `1,234,567`.
 pub fn grouped(n: u64) -> String {
     let digits = n.to_string();
@@ -164,6 +174,7 @@ mod tests {
             [0, 1023, 1024, 10_240, 1 << 20, 1_048_300].map(size),
             ["0B", "1023B", "1.0K", "10K", "1.0M", "1.0M"]
         );
+        assert_eq!([59, 60, 3599, 3600, 86_400, 604_800].map(span), ["59s", "1m", "59m", "1h", "1d", "7d"]);
         assert_eq!([0, 999, 1000, 1_234_567].map(grouped), ["0", "999", "1,000", "1,234,567"]);
         assert_eq!(date(0), "1970-01-01 00:00");
         assert_eq!(date(951_827_696), "2000-02-29 12:34");

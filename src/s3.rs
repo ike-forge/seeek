@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use aws_config::environment::EnvironmentVariableRegionProvider;
 use aws_config::meta::region::RegionProviderChain;
@@ -10,9 +10,11 @@ use aws_config::retry::RetryConfig;
 use aws_config::timeout::TimeoutConfig;
 use aws_config::{BehaviorVersion, Region, SdkConfig};
 use aws_credential_types::Credentials as Keys;
+use aws_credential_types::provider::ProvideCredentials;
 use aws_runtime::env_config::file::{EnvConfigFileKind as ProfileFileKind, EnvConfigFiles as ProfileFiles};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
+use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::types::{Delete, Object, ObjectIdentifier, RequestPayer};
 use aws_smithy_http_client::tls;
 use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
@@ -118,6 +120,14 @@ macro_rules! head_of {
             ..Head::default()
         }
     }};
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Presigned {
+    /// In the order asked for.
+    pub urls: Vec<String>,
+    /// Seconds the credentials have left, where fewer than asked for: the URLs die with them.
+    pub cut: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -279,9 +289,13 @@ impl Store {
         })
     }
 
-    async fn client(&self, bucket: &str) -> Result<Client, Failure> {
+    async fn base(&self) -> Result<&SdkConfig, Failure> {
         let base = self.base.get_or_init(|| sdk_config(&self.conn, self.home.as_deref())).await;
-        let base = base.as_ref().map_err(Clone::clone)?;
+        base.as_ref().map_err(Clone::clone)
+    }
+
+    async fn client(&self, bucket: &str) -> Result<Client, Failure> {
+        let base = self.base().await?;
         let region = lock(&self.regions).get(bucket).cloned().unwrap_or_default();
         let mut clients = lock(&self.clients);
         if let Some(client) = clients.get(&region) {
@@ -493,6 +507,33 @@ impl Store {
                 Err(e) => Err(describe(&e)),
             };
         }
+    }
+
+    /// GET URLs signed locally. The credentials are resolved once and signed
+    /// with as they are, so their expiry is the one the URLs share.
+    pub async fn presign(&self, targets: &[Target], ttl: Duration) -> Result<Presigned, Failure> {
+        let provider = self
+            .base()
+            .await?
+            .credentials_provider()
+            .ok_or_else(|| Failure::new("an anonymous connection cannot sign"))?;
+        let keys = provider.provide_credentials().await.map_err(|e| Failure::new(deepest(&e)))?;
+        let presigning = PresigningConfig::expires_in(ttl).map_err(|e| Failure::new(e.to_string()))?;
+        let mut urls = vec![];
+        for t in targets {
+            let config =
+                self.client(&t.bucket).await?.config().to_builder().credentials_provider(keys.clone());
+            let signed = Client::from_conf(config.build())
+                .get_object()
+                .bucket(&t.bucket)
+                .key(&t.key)
+                .presigned(presigning.clone())
+                .await
+                .map_err(|e| describe(&e))?;
+            urls.push(signed.uri().to_owned());
+        }
+        let left = keys.expiry().map(|at| at.duration_since(SystemTime::now()).unwrap_or_default().as_secs());
+        Ok(Presigned { urls, cut: left.filter(|l| *l < ttl.as_secs()) })
     }
 
     /// Adds everything below the prefixes and buckets of `targets` to `stats`,
@@ -881,11 +922,15 @@ where
         return Failure { message: text::clean(&format!("{code}: {message}")), code };
     }
     // The outer layers only say "dispatch failure".
-    let mut cause: &dyn std::error::Error = error;
+    Failure::new(deepest(error))
+}
+
+fn deepest(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut cause = error;
     while let Some(source) = cause.source() {
         cause = source;
     }
-    Failure::new(cause.to_string())
+    cause.to_string()
 }
 
 /// Names in the AWS files, in the order `aws configure list-profiles` uses.

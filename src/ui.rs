@@ -14,7 +14,7 @@ use crate::app::{
     App, CONFLICT, Cut, Field, Find, Flash, Focus, Info, Listing, Lit, Overlay, Phase, Picker, Scan, Shown,
     Tone, overlay_offset,
 };
-use crate::config::Choice;
+use crate::config::{Choice, Credentials};
 use crate::fuzzy::Fuzzy;
 use crate::keys::Action;
 use crate::layout::{FOOTER, MIN_HEIGHT, MIN_WIDTH};
@@ -1009,7 +1009,8 @@ impl Ui<'_, '_> {
         };
         let what = self.level.cut(&clean(&what), room);
         self.line(inner, 0, Line::from(self.span(Role::text_dim, format!(" {what}"))), None);
-        let room = room.saturating_sub(2 + 12);
+        let room = room.saturating_sub(2 + 14);
+        let anonymous = app.conn.credentials == Credentials::Anonymous;
         let rows = Field::ALL
             .iter()
             .map(|&field| {
@@ -1017,6 +1018,10 @@ impl Ui<'_, '_> {
                 let value = match (field, had.first()) {
                     (_, None) => None,
                     (Field::Version, Some(_)) => Some(format!("asks S3 for {} object(s)", had.len())),
+                    (Field::Presigned, Some(_)) if anonymous => None,
+                    (Field::Presigned, Some(_)) => {
+                        Some(format!("valid ‹ {} ›  h l to change, for {} object(s)", app.ttl().0, had.len()))
+                    }
                     (_, Some(first)) => {
                         let more =
                             if had.len() > 1 { format!("  +{} more", had.len() - 1) } else { String::new() };
@@ -1025,11 +1030,16 @@ impl Ui<'_, '_> {
                     }
                 };
                 let off = value.is_none();
+                let why = if field == Field::Presigned && anonymous {
+                    "an anonymous connection cannot sign"
+                } else {
+                    field.only()
+                };
                 let role = |on| if off { Role::border } else { on };
                 Line::from(vec![
                     self.span(role(Role::shortcut), format!("{} ", field.key())),
-                    self.span(role(Role::text), format!("{:<12}", field.label())),
-                    self.span(role(Role::text_dim), value.unwrap_or_else(|| field.only().to_owned())),
+                    self.span(role(Role::text), format!("{:<14}", field.label())),
+                    self.span(role(Role::text_dim), value.unwrap_or_else(|| why.to_owned())),
                 ])
             })
             .collect();

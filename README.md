@@ -42,9 +42,13 @@ seeek --config=./minio.toml
   lock, public access block, policy and lifecycle rules; `p` shows the policy.
   A setting the credentials may not read says so in its row.
 - **Copy** (`y`): a menu of the S3 URI (`y` again), the `https://` URL, the
-  ARN, the key, the name, the ETag or the version ID, a line per selected entry
-  that has it. The version ID costs a HEAD request per object; `null` where the
-  bucket keeps no versions.
+  ARN, the key, the name, the ETag, the version ID or a presigned URL, a line
+  per selected entry that has it. The version ID costs a HEAD request per
+  object; `null` where the bucket keeps no versions. A presigned URL is a GET
+  anyone holding it can use until it expires: `h` `l` in the menu pick 15m,
+  1h, 12h, 1d or 7d for the session, `presign_ttl` the default. Temporary
+  credentials (SSO, an assumed role) expire sooner and take the URL with them;
+  the status line says when.
 - **Find** (`F`): every folder and object below the open location, one row
   each, filtered as you type; the query is matched against the path below
   (`2026 jan` keeps `reports/2026/january.txt`). Rows are listed a request per
@@ -138,6 +142,7 @@ or `[keys]`.
 | `preview_bytes` | `262144` | read from the start of an object for its preview |
 | `list_limit` | `10000` | entries loaded up front; scrolling to the end loads more |
 | `find_limit` | `100000` | rows F keeps; the search stops there and says so |
+| `presign_ttl` | `"1h"` | 15m, 1h, 12h, 1d or 7d; how long a copied presigned URL works |
 | `sort` | `"name"` | name, size or modified |
 | `reverse` | `false` | reverse the sort |
 | `wrap` | `true` | wrap long preview lines |

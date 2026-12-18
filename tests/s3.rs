@@ -14,6 +14,7 @@ use seeek::run::Runtime;
 use seeek::s3::{Kind, Removal, Store, Target};
 use seeek::stats::Stats;
 use seeek::theme::Depth;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 fn config(extra: &[(&str, &str)]) -> Config {
@@ -87,6 +88,22 @@ async fn copies_the_current_version_id_and_null_where_there_is_none() {
     let current = writer().head_object().bucket("versions").key("kept.txt").send().await.unwrap();
     assert_eq!(ids, [current.version_id().unwrap()]);
     assert_eq!(store().version("docs", "readme.md").await.unwrap(), "null");
+}
+
+#[tokio::test]
+async fn a_presigned_url_reads_the_object_without_credentials() {
+    let signed =
+        store().presign(&[target(Kind::Object, "readme.md")], Duration::from_secs(900)).await.unwrap();
+    assert_eq!(signed.cut, None, "static keys do not expire");
+    let [url] = &signed.urls[..] else { panic!("{signed:?}") };
+    assert!(url.contains("X-Amz-Expires=900"), "{url}");
+    let path = url.strip_prefix("http://127.0.0.1:5055").unwrap();
+    let mut stream = tokio::net::TcpStream::connect("127.0.0.1:5055").await.unwrap();
+    let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:5055\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 200") && response.contains("# Seek"), "{response}");
 }
 
 #[tokio::test]
