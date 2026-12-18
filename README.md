@@ -38,6 +38,12 @@ seeek --config=./minio.toml
   bucket or the marked entries; `I` for the open location. It lists everything
   below, a request per 1000 keys, shows totals as they grow beside a spinner and
   stops when closed. Old versions and unfinished multipart uploads are not counted.
+- **Find** (`F`): every folder and object below the open location, one row
+  each, filtered as you type; the query is matched against the path below
+  (`2026 jan` keeps `reports/2026/january.txt`). Rows are listed a request per
+  1000 keys and act like any other: download, delete, info, sort. At most
+  `find_limit` rows are kept; a search cut there, stopped with `ctrl-k` or
+  failed says so in the list's title and the status line.
 - **Preview**: Markdown, HTML, JSON, CSV and TSV rendered, source code
   highlighted, gzip looked into, a hex dump for the rest. `[` and `]` switch
   between Preview, Raw and Info. A prefix shows its contents instead.
@@ -122,6 +128,7 @@ or `[keys]`.
 | `download_concurrency` | `4` | objects downloaded at once |
 | `preview_bytes` | `262144` | read from the start of an object for its preview |
 | `list_limit` | `10000` | entries loaded up front; scrolling to the end loads more |
+| `find_limit` | `100000` | rows F keeps; the search stops there and says so |
 | `sort` | `"name"` | name, size or modified |
 | `reverse` | `false` | reverse the sort |
 | `wrap` | `true` | wrap long preview lines |

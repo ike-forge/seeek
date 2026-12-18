@@ -11,7 +11,7 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::app::{
-    App, CONFLICT, Flash, Focus, Info, Listing, Lit, Overlay, Phase, Picker, Scan, Shown, Tone,
+    App, CONFLICT, Cut, Find, Flash, Focus, Info, Listing, Lit, Overlay, Phase, Picker, Scan, Shown, Tone,
     overlay_offset,
 };
 use crate::config::Choice;
@@ -47,6 +47,7 @@ enum Glyph {
     Dot,
     Done,
     Failed,
+    Warning,
 }
 
 impl Level {
@@ -73,6 +74,7 @@ impl Level {
             Glyph::Dot => ("·", "·", "-"),
             Glyph::Done => ("✓", "✓", "+"),
             Glyph::Failed => ("✗", "✗", "!"),
+            Glyph::Warning => ("\u{f071}", "⚠", "!"),
         };
         match self {
             Self::Nerd => nerd,
@@ -346,18 +348,18 @@ impl Ui<'_, '_> {
             return;
         }
         let app = self.app;
-        let Some(up) = app.at.parent() else {
+        let Some(column) = app.parent_rows() else {
             self.panel(area, Line::default(), false);
             return;
         };
-        let (entries, filter) = app.parent_rows().unwrap_or_default();
-        let mut title = vec![self.span(Role::text_dim, if up.is_root() { "buckets" } else { "parent" })];
+        let (entries, filter) = (column.rows, column.filter);
+        let mut title = vec![self.span(Role::text_dim, column.title)];
         if !filter.is_empty() {
             title.push(self.span(Role::text_faint, format!(" /{}", clean(filter))));
         }
         let inner = self.panel(area, Line::from(title), false);
         let fuzzy = Fuzzy::new(filter);
-        let at = entries.iter().position(|e| e.key == app.at.key_in_parent());
+        let at = column.here.and_then(|here| entries.iter().position(|e| e.key == here));
         let rows = usize::from(inner.height);
         let offset = overlay_offset(at.unwrap_or(0), rows);
         for (y, entry) in entries.iter().enumerate().skip(offset).take(rows) {
@@ -385,13 +387,17 @@ impl Ui<'_, '_> {
         } else {
             format!("{} of {total}{more}", app.visible.len())
         };
+        let name = if app.finding { "Found" } else { "Objects" };
         let mut title = vec![
-            self.span(if focused { Role::border_focused } else { Role::text_dim }, "Objects"),
+            self.span(if focused { Role::border_focused } else { Role::text_dim }, name),
             self.span(Role::text_faint, format!(" {count}")),
         ];
         let arrow = if app.reverse { " reversed" } else { "" };
         if app.sort != crate::app::Sort::Name || app.reverse {
             title.push(self.span(Role::text_faint, format!(" by {}{arrow}", app.sort.name())));
+        }
+        if let Some(find) = app.found() {
+            title.push(self.scan_state(find));
         }
         let inner = self.panel(area, Line::from(title), focused);
         if app.visible.is_empty() {
@@ -424,8 +430,42 @@ impl Ui<'_, '_> {
         }
     }
 
+    /// How far the search got; a cut or a failure is never left out.
+    fn scan_state(&self, find: &Find) -> Span<'static> {
+        let (glyph, role, text) = match (find.cut, &find.scan) {
+            (Some(Cut::Limit(n)), _) => {
+                (Glyph::Warning, Role::warning, format!("cut at {}", crate::text::grouped(n as u64)))
+            }
+            (Some(Cut::Stopped), _) => (Glyph::Warning, Role::warning, "stopped".into()),
+            (None, Scan::Failed(_)) => (Glyph::Failed, Role::error, "incomplete".into()),
+            (None, Scan::Running) => {
+                return self.span(Role::info, format!(" {} scanning", self.level.spinner(self.app.ticks)));
+            }
+            (None, Scan::Done) => return self.span(Role::text_faint, " complete"),
+        };
+        Span::styled(
+            format!(" {} {text}", self.level.glyph(glyph)),
+            self.fg(role).add_modifier(Modifier::BOLD),
+        )
+    }
+
     fn vacant(&mut self, area: Rect, listing: &Listing, at: &Location) {
         let key = |a| self.app.keymap.label(a).to_owned();
+        if let Some(find) = self.app.found() {
+            let (mut text, role) = match &find.scan {
+                Scan::Failed(e) if listing.entries.is_empty() => (e.message.clone(), Role::error),
+                Scan::Running if listing.entries.is_empty() => ("scanning".into(), Role::text_dim),
+                _ if listing.entries.is_empty() => {
+                    ("Nothing below here. Esc goes back.".into(), Role::text_dim)
+                }
+                _ => ("Nothing matches. Esc clears the query.".into(), Role::text_dim),
+            };
+            if let Some(gap) = find.gap() {
+                text += &format!("\n\n{} The {gap}.", self.level.glyph(Glyph::Warning));
+            }
+            self.wrapped(area, &text, role);
+            return;
+        }
         let (text, role) = if self.app.choosing {
             ("Not connected.".into(), Role::text_dim)
         } else if let Some(error) = &listing.error {
@@ -603,9 +643,23 @@ impl Ui<'_, '_> {
     fn status(&mut self, area: Rect) {
         let app = self.app;
         if app.filtering || app.searching {
-            let (label, input) =
-                if app.searching { ("search: ", &app.search) } else { ("filter: ", &app.filter) };
-            self.input(area, label, input);
+            let (label, input) = match (app.searching, app.finding) {
+                (true, _) => ("search: ", &app.search),
+                (false, true) => ("find: ", &app.filter),
+                (false, false) => ("filter: ", &app.filter),
+            };
+            // What the search left out stays beside the query, at most half the row.
+            let gap = app.found().and_then(Find::gap).filter(|_| !app.searching).map(|gap| {
+                let text = format!("{} {gap} ", self.level.glyph(Glyph::Warning));
+                self.level.cut(&text, usize::from(area.width) / 2)
+            });
+            let used = gap.as_deref().map_or(0, width) as u16;
+            let left = Rect { width: area.width - used, ..area };
+            if let Some(gap) = gap {
+                let right = Rect { x: area.x + left.width, width: used, ..area };
+                self.line(right, 0, Line::from(self.span(Role::warning, gap)), None);
+            }
+            self.input(left, label, input);
             return;
         }
         let mut spans = vec![Span::raw(" ")];
@@ -628,9 +682,11 @@ impl Ui<'_, '_> {
             let (role, prefix) = match toast.tone {
                 Tone::Info => (Role::text_dim, ""),
                 Tone::Success => (Role::success, ""),
+                Tone::Warning => (Role::warning, self.level.glyph(Glyph::Warning)),
                 Tone::Error => (Role::error, "error: "),
             };
-            spans.push(self.span(role, format!("{prefix}{}", toast.text)));
+            let gap = if prefix.is_empty() || prefix.ends_with(' ') { "" } else { " " };
+            spans.push(self.span(role, format!("{prefix}{gap}{}", toast.text)));
         } else {
             let dot = self.level.glyph(Glyph::Dot);
             let mut facts = vec![];
@@ -646,7 +702,8 @@ impl Ui<'_, '_> {
                 ));
             }
             if !app.filter.text.is_empty() {
-                facts.push(format!("filter: {}", app.filter.text));
+                let label = if app.finding { "find" } else { "filter" };
+                facts.push(format!("{label}: {}", app.filter.text));
             }
             if app.listing().is_some_and(|l| l.loading) {
                 facts.push("loading".into());
@@ -663,6 +720,11 @@ impl Ui<'_, '_> {
                 facts.push(format!("line {} of {} col {}", at.line + 1, pager.lines(), at.col + 1));
             }
             spans.push(self.span(Role::text_dim, facts.join(&format!(" {dot} "))));
+            if let Some(gap) = app.found().and_then(Find::gap) {
+                let sep = if facts.is_empty() { "" } else { "  " };
+                let text = format!("{sep}{} {gap}", self.level.glyph(Glyph::Warning));
+                spans.push(self.span(Role::warning, text));
+            }
         }
         self.line(area, 0, Line::from(spans), None);
     }
@@ -887,6 +949,7 @@ impl Ui<'_, '_> {
                     .map(|(tone, text)| {
                         let (role, sign) = match tone {
                             Tone::Error => (Role::error, "! "),
+                            Tone::Warning => (Role::warning, "! "),
                             _ => (Role::text, "$ "),
                         };
                         let text = self.level.cut(&clean(text), room);

@@ -325,7 +325,7 @@ fn the_parent_column_keeps_the_filter_it_was_left_with() {
     answer(&mut a, fx, &[entry(Kind::Prefix, "a/", 0), entry(Kind::Prefix, "p/", 0)]);
     keys(&mut a, "/p\nl");
     assert_eq!(a.at.uri(), "s3://b/p/");
-    let (rows, filter) = a.parent_rows().unwrap();
+    let seeek::app::Column { rows, filter, .. } = a.parent_rows().unwrap();
     assert_eq!(filter, "p");
     assert_eq!(rows.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["p/"]);
     assert!(frame(&a).contains("parent /p"));

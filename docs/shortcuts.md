@@ -14,6 +14,7 @@ twice.
 | `i` `I` | statistics of the entry or marks / of the open location | free (IntelliJ's `ctrl-i` arrives as `Tab`); shifted is the stronger variant |
 | `y` | yank the `s3://` URI; in the log, the line; in the preview, the selection, else the line. Spends marks and range, flashes what it took; a zoomed preview hides the rows, so a URI yank toasts there | vim |
 | `/` | filter the list (fuzzy: `scor nvi` keeps `scoring-nvidia-…`, the matched letters lit), search the pickers, and the preview incrementally | vim |
+| `F` | find: every folder and object below the open location, one row each, the query matched against the path. `h` or `Esc` goes back; `F` there again shows the same results | free; the stronger `/`, whose own shift is the palette's `?` |
 | `n` `N` | next / previous match | vim |
 | `s` `S` | sort by name, size, modified / reverse | LazyDB; shifted is the stronger variant |
 | `r` | refresh | LazyGit |
@@ -24,7 +25,7 @@ twice.
 | `C` | connections | LazyDB |
 | `ctrl-g` | go to a URI | free chord |
 | `ctrl-t` | themes | shared vocabulary |
-| `ctrl-k` | cancel downloads and deletions | LazyDB; `Esc` would stop them by accident |
+| `ctrl-k` | cancel downloads, deletions and searches | LazyDB; `Esc` would stop them by accident |
 | `L` `D` | command log, diagnostics | shifted: rare |
 | `?`, `ctrl-p` | palette | shared vocabulary |
 | `Esc` `q` `ctrl-c` | leave, quit, quit now | shared vocabulary |
@@ -55,5 +56,5 @@ twice.
 ## Budget
 
 - Letters free: `a c f m o p t u x`; `b e` only outside the preview
-- Shifted free: `A B E F H M O P Q R T U X Y Z`
+- Shifted free: `A B E H M O P Q R T U X Y Z`
 - Chords free: `f l n o r v x y`; `ctrl-u` and `ctrl-w` edit inside text input

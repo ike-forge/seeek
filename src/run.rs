@@ -43,6 +43,7 @@ pub struct Runtime {
     hover: Option<AbortHandle>,
     preview: Option<AbortHandle>,
     measure: Option<AbortHandle>,
+    find: Option<AbortHandle>,
     home: Option<PathBuf>,
     cwd: PathBuf,
 }
@@ -57,6 +58,7 @@ impl Runtime {
             hover: None,
             preview: None,
             measure: None,
+            find: None,
             home,
             cwd,
         }
@@ -190,6 +192,23 @@ impl Runtime {
                 self.measure = Some(task.abort_handle());
             }
             Effect::StopMeasure => self.stop_measure(),
+            Effect::Find { epoch, id, at } => {
+                self.stop_find();
+                let Some(store) = self.stores.get(&epoch).cloned() else {
+                    return;
+                };
+                let task = tokio::spawn(async move {
+                    let result = store
+                        .find(&at, |entries| {
+                            let _ = tx.send(Msg::Found { id, entries, scan: Scan::Running });
+                        })
+                        .await;
+                    let scan = result.map_or_else(Scan::Failed, |()| Scan::Done);
+                    let _ = tx.send(Msg::Found { id, entries: vec![], scan });
+                });
+                self.find = Some(task.abort_handle());
+            }
+            Effect::StopFind => self.stop_find(),
             Effect::Profiles { epoch, conn } => {
                 let home = self.home.clone();
                 tokio::spawn(async move {
@@ -229,6 +248,12 @@ impl Runtime {
 
     fn stop_measure(&mut self) {
         if let Some(task) = self.measure.take() {
+            task.abort();
+        }
+    }
+
+    fn stop_find(&mut self) {
+        if let Some(task) = self.find.take() {
             task.abort();
         }
     }
