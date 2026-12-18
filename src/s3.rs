@@ -15,6 +15,7 @@ use aws_runtime::env_config::file::{EnvConfigFileKind as ProfileFileKind, EnvCon
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::presigning::PresigningConfig;
+use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{Delete, Object, ObjectIdentifier, RequestPayer};
 use aws_smithy_http_client::tls;
 use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
@@ -61,7 +62,7 @@ pub struct Failure {
 }
 
 impl Failure {
-    fn new(message: impl Into<String>) -> Self {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
         Self { code: String::new(), message: text::clean(&message.into()) }
     }
 
@@ -149,7 +150,7 @@ impl Target {
     /// The `https://` address, as the console shows it; a custom endpoint keeps its scheme.
     pub fn url(&self, conn: &Connection) -> String {
         let bucket = &self.bucket;
-        let path = if self.kind == Kind::Bucket { String::new() } else { escape(&self.key) };
+        let path = if self.kind == Kind::Bucket { String::new() } else { escape(&self.key, b"-._~/") };
         // A dotted bucket breaks the virtual host's wildcard certificate.
         let path_style = conn.path_style || bucket.contains('.');
         let (scheme, host) = if conn.endpoint.is_empty() {
@@ -224,11 +225,11 @@ pub struct Removal {
     pub bytes: u64,
 }
 
-/// Percent-encodes all but unreserved characters and the delimiter.
-fn escape(key: &str) -> String {
+/// Percent-encodes all but alphanumerics and `safe`.
+fn escape(key: &str, safe: &[u8]) -> String {
     let mut out = String::with_capacity(key.len());
     for b in key.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+        if b.is_ascii_alphanumeric() || safe.contains(&b) {
             out.push(char::from(b));
         } else {
             out += &format!("%{b:02X}");
@@ -767,42 +768,115 @@ impl Store {
         let dir = item.path.parent().unwrap_or(Path::new("."));
         tokio::fs::create_dir_all(dir).await.map_err(io)?;
         let part = Part(dir.join(format!(".seeek-{}-{tag}.part", std::process::id())));
-        let mut body = loop {
-            let sent = self
-                .client(&item.bucket)
-                .await?
-                .get_object()
-                .bucket(&item.bucket)
-                .key(&item.key)
-                .set_request_payer(self.payer())
-                .send()
-                .await;
-            match sent {
-                Ok(out) => break out,
-                Err(e) if self.redirected(&item.bucket, &e) => {}
-                Err(e) => return Err(describe(&e)),
-            }
-        };
-        let expected = body.content_length();
-        let mut written = 0u64;
-        let mut file =
-            tokio::fs::OpenOptions::new().write(true).create_new(true).open(&part.0).await.map_err(io)?;
-        while let Some(chunk) = body.body.next().await {
-            let chunk = chunk.map_err(|e| Failure::new(format!("{}: {e}", item.key)))?;
-            file.write_all(&chunk).await.map_err(io)?;
-            written += chunk.len() as u64;
-            progress(chunk.len() as u64);
-        }
-        file.flush().await.map_err(io)?;
-        drop(file);
-        if expected.is_some_and(|e| unsigned(Some(e)) != written) {
-            return Err(Failure::new(format!("{}: the connection closed early", item.key)));
-        }
+        self.fetch(&item.bucket, &item.key, &part.0, &mut progress).await?;
         if !overwrite && item.path.symlink_metadata().is_ok() {
             return Ok(false);
         }
         tokio::fs::rename(&part.0, &item.path).await.map_err(io)?;
         Ok(true)
+    }
+}
+
+impl Store {
+    /// Writes the whole object to `path`, which must not exist; returns its ETag.
+    pub async fn fetch(
+        &self,
+        bucket: &str,
+        key: &str,
+        path: &Path,
+        mut progress: impl FnMut(u64),
+    ) -> Result<String, Failure> {
+        let io = |e: std::io::Error| Failure::new(format!("{}: {e}", path.display()));
+        let mut out = self
+            .call(bucket, |c| c.get_object().bucket(bucket).key(key).set_request_payer(self.payer()).send())
+            .await?;
+        let expected = out.content_length();
+        let mut written = 0u64;
+        let mut file =
+            tokio::fs::OpenOptions::new().write(true).create_new(true).open(path).await.map_err(io)?;
+        while let Some(chunk) = out.body.next().await {
+            let chunk = chunk.map_err(|e| Failure::new(format!("{key}: {e}")))?;
+            file.write_all(&chunk).await.map_err(io)?;
+            written += chunk.len() as u64;
+            progress(chunk.len() as u64);
+        }
+        file.flush().await.map_err(io)?;
+        if expected.is_some_and(|e| unsigned(Some(e)) != written) {
+            return Err(Failure::new(format!("{key}: the connection closed early")));
+        }
+        Ok(out.e_tag().unwrap_or_default().to_owned())
+    }
+
+    /// Replaces the object with `path` unless its ETag is no longer `etag`.
+    /// Its type, metadata, tags, storage class and encryption are kept; lock
+    /// settings follow the bucket's default.
+    pub async fn upload(&self, bucket: &str, key: &str, path: &Path, etag: &str) -> Result<(), Failure> {
+        if !self.conn.writable {
+            return Err(Failure::new("the connection is read-only"));
+        }
+        let head = self
+            .call(bucket, |c| c.head_object().bucket(bucket).key(key).set_request_payer(self.payer()).send())
+            .await?;
+        if head.e_tag() != Some(etag) {
+            return Err(Failure {
+                code: "PreconditionFailed".into(),
+                message: "the object changed since it was opened".into(),
+            });
+        }
+        let tags = self
+            .call(bucket, |c| {
+                c.get_object_tagging().bucket(bucket).key(key).set_request_payer(self.payer()).send()
+            })
+            .await
+            .map_err(|e| Failure::new(format!("cannot read its tags to keep them: {}", e.message)))?;
+        let tagging = tags
+            .tag_set()
+            .iter()
+            .map(|t| format!("{}={}", escape(t.key(), b"-._~"), escape(t.value(), b"-._~")))
+            .collect::<Vec<_>>()
+            .join("&");
+        // Servers without conditional writes refuse the header; the HEAD above stands in.
+        let mut conditional = true;
+        loop {
+            let body = ByteStream::from_path(path)
+                .await
+                .map_err(|e| Failure::new(format!("{}: {e}", path.display())))?;
+            let sent = self
+                .client(bucket)
+                .await?
+                .put_object()
+                .bucket(bucket)
+                .key(key)
+                .body(body)
+                .set_if_match(conditional.then(|| etag.to_owned()))
+                .set_content_type(head.content_type().map(str::to_owned))
+                .set_content_encoding(head.content_encoding().map(str::to_owned))
+                .set_content_language(head.content_language().map(str::to_owned))
+                .set_content_disposition(head.content_disposition().map(str::to_owned))
+                .set_cache_control(head.cache_control().map(str::to_owned))
+                .set_website_redirect_location(head.website_redirect_location().map(str::to_owned))
+                .set_metadata(head.metadata().cloned())
+                .set_storage_class(head.storage_class().cloned())
+                .set_server_side_encryption(head.server_side_encryption().cloned())
+                .set_ssekms_key_id(head.ssekms_key_id().map(str::to_owned))
+                .set_bucket_key_enabled(head.bucket_key_enabled())
+                .set_tagging((!tagging.is_empty()).then(|| tagging.clone()))
+                .set_request_payer(self.payer())
+                .send()
+                .await;
+            match sent {
+                Ok(_) => return Ok(()),
+                Err(e) if self.redirected(bucket, &e) => {}
+                Err(e) if conditional && e.code() == Some("NotImplemented") => conditional = false,
+                Err(e) if e.code() == Some("PreconditionFailed") => {
+                    return Err(Failure {
+                        code: "PreconditionFailed".into(),
+                        message: "the object changed since it was opened".into(),
+                    });
+                }
+                Err(e) => return Err(describe(&e)),
+            }
+        }
     }
 }
 

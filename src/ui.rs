@@ -11,8 +11,8 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::app::{
-    App, CONFLICT, Cut, Field, Find, Flash, Focus, Info, Listing, Lit, Overlay, Phase, Picker, Scan, Shown,
-    Tone, overlay_offset,
+    App, CONFLICT, Cut, Edit, Field, Find, Flash, Focus, Info, Listing, Lit, Overlay, Phase, Picker, Scan,
+    Shown, Stage, Tone, overlay_offset,
 };
 use crate::config::{Choice, Credentials};
 use crate::fuzzy::Fuzzy;
@@ -49,6 +49,8 @@ enum Glyph {
     Failed,
     Warning,
     Bookmark,
+    Filled,
+    Unfilled,
 }
 
 impl Level {
@@ -77,6 +79,8 @@ impl Level {
             Glyph::Failed => ("✗", "✗", "!"),
             Glyph::Warning => ("\u{f071}", "⚠", "!"),
             Glyph::Bookmark => ("\u{f02e}", "◆", "*"),
+            Glyph::Filled => ("━", "━", "="),
+            Glyph::Unfilled => ("─", "─", "-"),
         };
         match self {
             Self::Nerd => nerd,
@@ -932,6 +936,7 @@ impl Ui<'_, '_> {
                 self.choices(Self::below(inner, 4), *cursor, rows);
             }
             Overlay::Delete { targets, removal, .. } => self.delete(area, targets, removal.as_ref()),
+            Overlay::Edit(edit) => self.edit(area, edit),
             Overlay::Copy { targets, cursor } => self.copy(area, targets, *cursor),
             Overlay::ReadOnly => {
                 let inner = self.dialog(area, "Read-only");
@@ -1093,6 +1098,73 @@ impl Ui<'_, '_> {
         self.line(inner, 2, Line::from(self.span(Role::text_dim, format!(" {asked}"))), None);
         let note = self.level.cut("irreversible unless the bucket keeps versions", room);
         self.line(inner, 3, Line::from(self.span(Role::text_dim, format!(" {note}"))), None);
+    }
+
+    fn edit(&mut self, area: Rect, edit: &Edit) {
+        let app = self.app;
+        let title = match edit.stage {
+            Stage::Changed { .. } | Stage::Uploading { .. } => "Upload",
+            _ => "Open in editor",
+        };
+        let inner = self.dialog(area, title);
+        let room = usize::from(inner.width).saturating_sub(1);
+        let mut lines: Vec<(String, Role, bool)> = vec![(edit.target.uri(), Role::text, false)];
+        let total = edit.target.size;
+        let spinner = self.level.spinner(app.ticks);
+        match &edit.stage {
+            Stage::Ask => {
+                lines.push((format!("y downloads {} to open it", size(total)), Role::warning, true));
+                let limit = size(app.config.int("edit_ask_bytes"));
+                lines.push((format!("larger than edit_ask_bytes ({limit})"), Role::text_dim, false));
+            }
+            Stage::Fetching { bytes } => {
+                let percent = (bytes * 100).checked_div(total).unwrap_or(100);
+                let text = format!("{spinner} downloading {} of {} {percent}%", size(*bytes), size(total));
+                lines.push((text, Role::info, false));
+                let filled = usize::try_from((*bytes).min(total)).unwrap_or(0) * room
+                    / usize::try_from(total).unwrap_or(1).max(1);
+                let bar = Line::from(vec![
+                    Span::raw(" "),
+                    self.span(Role::accent, self.level.glyph(Glyph::Filled).repeat(filled)),
+                    self.span(
+                        Role::border,
+                        self.level.glyph(Glyph::Unfilled).repeat(room.saturating_sub(filled + 1)),
+                    ),
+                ]);
+                self.line(inner, 2, bar, None);
+            }
+            Stage::Open { .. } => lines.push(("open in the editor".into(), Role::text_dim, false)),
+            Stage::Changed { bytes, .. } if app.conn.writable => {
+                lines.push((
+                    format!("y uploads your version ({}) over it", size(*bytes)),
+                    Role::warning,
+                    true,
+                ));
+                lines.push((format!("as {}", app.conn.label()), Role::text_dim, false));
+                lines.push(("irreversible unless the bucket keeps versions".into(), Role::text_dim, false));
+            }
+            Stage::Changed { path, .. } => {
+                lines.push((
+                    "changed; the connection is read-only: nothing uploaded".into(),
+                    Role::error,
+                    true,
+                ));
+                lines.push((format!("your version: {}", path.display()), Role::text_dim, false));
+                let text = "access = \"read-write\" on the connection allows uploading";
+                lines.push((text.into(), Role::text_dim, false));
+            }
+            Stage::Uploading { bytes, .. } => {
+                lines.push((format!("{spinner} uploading {}", size(*bytes)), Role::info, false));
+            }
+        }
+        for (y, (text, role, bold)) in lines.into_iter().enumerate() {
+            let text = self.level.cut(&clean(&text), room);
+            let mut style = self.fg(role);
+            if bold {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            self.line(inner, y as u16, Line::from(Span::styled(format!(" {text}"), style)), None);
+        }
     }
 
     fn download(

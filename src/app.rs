@@ -23,6 +23,7 @@ use crate::theme::{Depth, Ground, Theme, hex};
 const TOAST_TICKS: u8 = 20;
 const PREVIEWS: usize = 24;
 const LOG_LINES: usize = 500;
+const READING: &str = "still reading the object; try again";
 /// The runtime sends a [`Msg::Frame`] this often while a slide runs.
 pub const FRAME_MS: u64 = 16;
 
@@ -116,6 +117,53 @@ pub enum Phase {
 pub struct Job {
     pub id: u64,
     pub phase: Phase,
+}
+
+/// An object opened in the editor, from its download to its upload.
+#[derive(Debug, Clone)]
+pub struct Edit {
+    pub job: u64,
+    pub target: Target,
+    pub stage: Stage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stage {
+    /// Larger than `edit_ask_bytes`.
+    Ask,
+    Fetching {
+        bytes: u64,
+    },
+    /// The editor has the file.
+    Open {
+        path: PathBuf,
+        etag: String,
+    },
+    Changed {
+        path: PathBuf,
+        etag: String,
+        bytes: u64,
+    },
+    Uploading {
+        path: PathBuf,
+        bytes: u64,
+    },
+}
+
+/// A downloaded object, ready for the editor.
+#[derive(Debug, Clone)]
+pub struct Opened {
+    pub path: PathBuf,
+    pub etag: String,
+}
+
+/// How the editor left the file.
+#[derive(Debug, Clone)]
+pub struct Edited {
+    pub changed: bool,
+    pub bytes: u64,
+    /// Why the editor did not exit cleanly.
+    pub failed: Option<String>,
 }
 
 /// A confirmed deletion; one runs at a time.
@@ -434,6 +482,7 @@ pub enum Overlay {
     },
     ReadOnly,
     Quit,
+    Edit(Box<Edit>),
     Info(Box<Info>),
     Log {
         cursor: usize,
@@ -555,6 +604,18 @@ pub enum Msg {
     /// In the order asked for.
     Versions(Result<Vec<String>, Failure>),
     Presigned(Result<Presigned, Failure>),
+    Fetched {
+        job: u64,
+        result: Result<Opened, Failure>,
+    },
+    Edited {
+        job: u64,
+        result: Result<Edited, Failure>,
+    },
+    Uploaded {
+        job: u64,
+        result: Result<(), Failure>,
+    },
     Note(Tone, String),
 }
 
@@ -650,6 +711,31 @@ pub enum Effect {
         epoch: u64,
         targets: Vec<Target>,
         secs: u64,
+    },
+    /// Downloads the object into a private directory for the editor.
+    Fetch {
+        job: u64,
+        epoch: u64,
+        bucket: String,
+        key: String,
+        name: String,
+        writable: bool,
+    },
+    /// Hands the terminal to `editor` until it exits; empty: VISUAL, EDITOR, vi.
+    Edit {
+        job: u64,
+        editor: String,
+    },
+    Upload {
+        job: u64,
+        bucket: String,
+        key: String,
+        etag: String,
+    },
+    /// Stops the job's transfer and removes its directory, unless `keep`.
+    Release {
+        job: u64,
+        keep: bool,
     },
     Yank(String),
     /// Ends the flash of this id. A timer: the shared tick is too coarse.
@@ -1055,6 +1141,7 @@ impl App {
             || !self.jobs.is_empty()
             || self.deleting.is_some()
             || matches!(&self.overlay, Some(Overlay::Delete { removal: None, .. }))
+            || matches!(&self.overlay, Some(Overlay::Edit(e)) if matches!(e.stage, Stage::Fetching { .. } | Stage::Uploading { .. }))
             || matches!(&self.overlay, Some(Overlay::Info(i)) if matches!(i.scan, Scan::Running))
             || self.scanning()
             || self.listings.values().any(|l| l.loading)
@@ -1691,6 +1778,14 @@ impl App {
                 let input = Input::new(&self.default_path(&targets));
                 self.overlay = Some(Overlay::Download { input, targets, error: None, hints: vec![] });
             }
+            Action::Edit => {
+                let Some(target) = self.selection().into_iter().next() else { return };
+                let mut edit = Edit { job: self.id(), target, stage: Stage::Ask };
+                if edit.target.size <= self.config.int("edit_ask_bytes") {
+                    self.download_for_editor(&mut edit, fx);
+                }
+                self.overlay = Some(Overlay::Edit(Box::new(edit)));
+            }
             Action::Delete => {
                 let targets = self.selection();
                 let job = self.id();
@@ -1992,7 +2087,13 @@ impl App {
         let objects = self.focus == Focus::Objects;
         match action {
             Action::Yank if !objects && self.pager.rows.is_empty() => Some("nothing to copy"),
-            Action::Info | Action::Delete if !objects => Some("leave the preview first: press esc"),
+            Action::Info | Action::Delete | Action::Download if !objects => {
+                Some("leave the preview first: press esc")
+            }
+            Action::Edit if !self.marks.is_empty() || self.anchor.is_some() => {
+                Some("the editor opens one object: esc clears the selection")
+            }
+            Action::Edit => self.uneditable(),
             Action::Delete if self.deleting.is_some() => Some("a deletion is running"),
             Action::InfoHere | Action::Find if self.at.is_root() => Some("open a bucket first"),
             Action::Find if !objects => Some("leave the preview first: press esc"),
@@ -2023,6 +2124,172 @@ impl App {
             }
             _ => None,
         }
+    }
+
+    /// The editor's key is shown unless it cannot be used once the preview is in.
+    fn editable(&self) -> bool {
+        self.uneditable().is_none_or(|why| why == READING)
+    }
+
+    /// Why the editor cannot open the row under the cursor.
+    fn uneditable(&self) -> Option<&'static str> {
+        match self.entry() {
+            None => return Some("nothing selected"),
+            Some(e) if e.kind != Kind::Object => return Some("only objects open in the editor"),
+            Some(_) => {}
+        }
+        match self.preview.as_ref().map(|p| &p.shown) {
+            Some(Shown::Ready { head, .. }) if head.archived => Some("archived: S3 serves it once restored"),
+            Some(Shown::Ready { doc, .. }) if doc.binary => Some("binary data: the editor opens text only"),
+            // The preview inflates it; the editor would get the compressed bytes.
+            Some(Shown::Ready { head, .. }) if head.bytes.starts_with(&[0x1f, 0x8b]) => {
+                Some("compressed: the editor opens text only")
+            }
+            Some(Shown::Ready { .. }) => None,
+            Some(Shown::Loading) | None => Some(READING),
+            Some(Shown::Failed(_)) => Some("the object cannot be read"),
+        }
+    }
+
+    fn download_for_editor(&mut self, edit: &mut Edit, fx: &mut Vec<Effect>) {
+        edit.stage = Stage::Fetching { bytes: 0 };
+        fx.push(Effect::Fetch {
+            job: edit.job,
+            epoch: self.epoch,
+            bucket: edit.target.bucket.clone(),
+            key: edit.target.key.clone(),
+            name: edit.target.file_name(),
+            writable: self.conn.writable,
+        });
+    }
+
+    /// The overlay's edit, if it is `job` at a stage `stage` accepts; else
+    /// the job's leftovers are released.
+    fn editing(&mut self, job: u64, stage: fn(&Stage) -> bool, fx: &mut Vec<Effect>) -> Option<Edit> {
+        match &self.overlay {
+            Some(Overlay::Edit(e)) if e.job == job && stage(&e.stage) => Some((**e).clone()),
+            _ => {
+                fx.push(Effect::Release { job, keep: false });
+                None
+            }
+        }
+    }
+
+    fn fetched(&mut self, job: u64, result: Result<Opened, Failure>, fx: &mut Vec<Effect>) {
+        let Some(mut edit) = self.editing(job, |s| matches!(s, Stage::Fetching { .. }), fx) else { return };
+        match result {
+            Ok(Opened { path, etag }) => {
+                let local = shell(&path.to_string_lossy());
+                self.aws(format!("s3 cp {} {local}", shell(&edit.target.uri())));
+                edit.stage = Stage::Open { path, etag };
+                fx.push(Effect::Edit { job, editor: self.config.get("editor").to_owned() });
+                self.overlay = Some(Overlay::Edit(Box::new(edit)));
+            }
+            Err(e) => {
+                self.overlay = None;
+                fx.push(Effect::Release { job, keep: false });
+                self.say(Tone::Error, format!("cannot open {}: {}", edit.target.base(), e.message));
+            }
+        }
+    }
+
+    fn edited(&mut self, job: u64, result: Result<Edited, Failure>, fx: &mut Vec<Effect>) {
+        let Some(mut edit) = self.editing(job, |s| matches!(s, Stage::Open { .. }), fx) else { return };
+        let Stage::Open { path, etag } = edit.stage.clone() else { return };
+        let name = edit.target.base().to_owned();
+        self.overlay = None;
+        match result {
+            Err(e) => {
+                fx.push(Effect::Release { job, keep: false });
+                self.say(Tone::Error, e.message);
+            }
+            Ok(Edited { changed: false, failed, .. }) => {
+                fx.push(Effect::Release { job, keep: false });
+                match failed {
+                    Some(why) => self.say(Tone::Warning, why),
+                    None => self.say(Tone::Info, format!("{name} closed unchanged")),
+                }
+            }
+            Ok(Edited { changed: true, failed: Some(why), .. }) => {
+                fx.push(Effect::Release { job, keep: true });
+                self.say(
+                    Tone::Warning,
+                    format!("{why}; not uploaded, your version is in {}", path.display()),
+                );
+            }
+            Ok(Edited { changed: true, bytes, failed: None }) => {
+                edit.stage = Stage::Changed { path, etag, bytes };
+                self.overlay = Some(Overlay::Edit(Box::new(edit)));
+            }
+        }
+    }
+
+    fn uploaded(&mut self, job: u64, result: Result<(), Failure>, fx: &mut Vec<Effect>) {
+        let Some(edit) = self.editing(job, |s| matches!(s, Stage::Uploading { .. }), fx) else { return };
+        let Stage::Uploading { path, bytes } = &edit.stage else { return };
+        self.overlay = None;
+        let name = edit.target.base();
+        match result {
+            Ok(()) => {
+                fx.push(Effect::Release { job, keep: false });
+                self.say(Tone::Success, format!("uploaded {name} ({})", text::size(*bytes)));
+                self.forget_bucket(&edit.target.bucket, fx);
+            }
+            Err(e) => {
+                fx.push(Effect::Release { job, keep: true });
+                let text =
+                    format!("{name} not uploaded: {}; your version is in {}", e.message, path.display());
+                self.say(Tone::Error, text);
+            }
+        }
+    }
+
+    /// Keys of the edit dialog; false closes it.
+    fn edit_key(&mut self, edit: &mut Edit, key: Key, fx: &mut Vec<Effect>) -> bool {
+        let job = edit.job;
+        let no = matches!(key, Key::Esc | Key::Enter | Key::Char('n' | 'q'));
+        match &edit.stage {
+            Stage::Ask if key == Key::Char('y') => self.download_for_editor(edit, fx),
+            Stage::Ask if no => {
+                self.say(Tone::Info, "nothing opened");
+                return false;
+            }
+            Stage::Fetching { .. } if matches!(key, Key::Esc | Key::Char('q')) => {
+                fx.push(Effect::Release { job, keep: false });
+                self.say(Tone::Info, "opening cancelled");
+                return false;
+            }
+            Stage::Changed { path, etag, bytes } if key == Key::Char('y') && self.conn.writable => {
+                let t = &edit.target;
+                let command = format!(
+                    "s3api put-object --bucket {} --key {} --body {} --if-match {}",
+                    shell(&t.bucket),
+                    shell(&t.key),
+                    shell(&path.to_string_lossy()),
+                    shell(etag)
+                );
+                self.aws(command);
+                let (bucket, key, etag) = (t.bucket.clone(), t.key.clone(), etag.clone());
+                fx.push(Effect::Upload { job, bucket, key, etag });
+                edit.stage = Stage::Uploading { path: path.clone(), bytes: *bytes };
+            }
+            Stage::Changed { path, .. } if no => {
+                fx.push(Effect::Release { job, keep: true });
+                self.say(Tone::Warning, format!("not uploaded; your version is in {}", path.display()));
+                return false;
+            }
+            Stage::Uploading { path, .. } if key == Key::Esc => {
+                fx.push(Effect::Release { job, keep: true });
+                let text = format!(
+                    "upload stopped, it may have landed: r shows; your version is in {}",
+                    path.display()
+                );
+                self.say(Tone::Warning, text);
+                return false;
+            }
+            _ => {}
+        }
+        true
     }
 
     pub fn default_path(&self, targets: &[Target]) -> String {
@@ -2256,6 +2523,11 @@ impl App {
                 }
                 _ => {}
             },
+            Overlay::Edit(edit) => {
+                if !self.edit_key(edit, key, fx) {
+                    return;
+                }
+            }
             Overlay::Copy { targets, cursor } => {
                 let field = match key {
                     Key::Esc | Key::Char('q') => return,
@@ -2573,7 +2845,7 @@ impl App {
             Overlay::Goto(_) => 1,
             Overlay::Download { .. } => 8,
             Overlay::Conflict { .. } => 7,
-            Overlay::Delete { .. } => 4,
+            Overlay::Delete { .. } | Overlay::Edit(_) => 4,
             Overlay::Copy { .. } => 2 + Field::ALL.len(),
             Overlay::ReadOnly => 4,
             Overlay::Quit => 2,
@@ -2595,6 +2867,16 @@ impl App {
             Overlay::Download { .. } => &[(Key::Enter, "Download"), (Key::Tab, "Complete path")],
             Overlay::Conflict { .. } => &[(Key::Enter, "Confirm")],
             Overlay::Delete { .. } => &[(Key::Enter, "Keep"), (Key::Char('y'), "Delete")],
+            Overlay::Edit(e) => match e.stage {
+                Stage::Ask => &[(Key::Enter, "Cancel"), (Key::Char('y'), "Open")],
+                Stage::Fetching { .. } => &[(Key::Esc, "Cancel")],
+                Stage::Open { .. } => &[],
+                Stage::Changed { .. } if self.conn.writable => {
+                    &[(Key::Enter, "Keep local"), (Key::Char('y'), "Upload")]
+                }
+                Stage::Changed { .. } => &[(Key::Enter, "Close")],
+                Stage::Uploading { .. } => &[(Key::Esc, "Stop")],
+            },
             Overlay::Copy { .. } => &[(Key::Enter, "Copy")],
             Overlay::ReadOnly => &[(Key::Enter, "Close")],
             Overlay::Quit => &[(Key::Enter, "Stay"), (Key::Char('y'), "Quit")],
@@ -2675,9 +2957,15 @@ impl App {
             if !self.pager.matches.is_empty() {
                 actions.extend([Action::Next, Action::Prev]);
             }
-            actions.extend([Action::NextTab, Action::Wrap, Action::Zoom, Action::Download]);
+            actions.extend([Action::NextTab, Action::Wrap, Action::Zoom]);
+            if self.editable() {
+                actions.push(Action::Edit);
+            }
         } else if self.entry().is_some() {
             actions.extend([Action::Download, Action::Yank]);
+            if self.editable() {
+                actions.push(Action::Edit);
+            }
             if self.conn.writable && !self.at.is_root() {
                 actions.push(Action::Delete);
             }
@@ -2809,6 +3097,12 @@ impl App {
                 if let Some(Phase::Running { bytes, .. }) = self.phase(job) {
                     *bytes += more;
                 }
+                if let Some(Overlay::Edit(e)) = &mut self.overlay
+                    && let Stage::Fetching { bytes } = &mut e.stage
+                    && e.job == job
+                {
+                    *bytes += more;
+                }
             }
             Msg::FileDone { job, outcome } => {
                 if let Some(Phase::Running { done, skipped, errors, .. }) = self.phase(job) {
@@ -2842,6 +3136,9 @@ impl App {
             Msg::Completed { input: asked, matches } => self.completed(&asked, matches),
             Msg::Versions(result) => self.versions(result, &mut fx),
             Msg::Presigned(result) => self.presigned(result, &mut fx),
+            Msg::Fetched { job, result } => self.fetched(job, result, &mut fx),
+            Msg::Edited { job, result } => self.edited(job, result, &mut fx),
+            Msg::Uploaded { job, result } => self.uploaded(job, result, &mut fx),
             Msg::Note(tone, text) => self.say(tone, text),
             _ => {}
         }

@@ -1,8 +1,8 @@
 # seeek
 
 A terminal explorer for S3 and S3-compatible storage ("seek"): yazi's columns
-and vim's motions. Browse, preview and download; delete only where a
-connection is configured `read-write`.
+and vim's motions. Browse, preview, download and read in your editor; delete
+and upload an edit only where a connection is configured `read-write`.
 
 ## Install
 
@@ -33,6 +33,14 @@ seeek --config=./minio.toml
 - **Download** (`w`): the object, the prefix or bucket with everything below it,
   or the marked entries. The prompt is prefilled; `Tab` completes directories.
   Existing files are only replaced when confirmed.
+- **Edit** (`e`, `ctrl-e` in the preview): a text object, downloaded whole into
+  a private temporary directory and opened in `editor`, else `$VISUAL`, else
+  `$EDITOR`, else `vi`. A GUI editor needs its wait flag (`code --wait`).
+  Above `edit_ask_bytes` it asks first; `Esc` stops the download. Closed
+  unchanged, the copy is removed. Changed, `y` uploads it over the object,
+  keeping its type, metadata, tags, storage class and encryption, and only if
+  the object has not changed since it was opened; otherwise the copy is kept
+  and its path shown. On a read-only connection the file is read-only too.
 - **Info** (`i`): object count, total, average and largest size, oldest and
   newest change, and totals per storage class and extension, for a prefix, a
   bucket or the marked entries; `I` for the open location. It lists everything
@@ -116,8 +124,8 @@ Without `profile`, `access_key_id` or `anonymous`, the AWS defaults apply:
 `credential_process`. If several are set, the one from the highest layer wins.
 
 Project files cannot set `access`, `access_key_id`, `secret_access_key`, `session_token`,
-`config_file`, `credentials_file`, `ca_bundle`, `request_payer`, `download_dir`
-or `[keys]`.
+`config_file`, `credentials_file`, `ca_bundle`, `request_payer`, `download_dir`,
+`editor` or `[keys]`.
 
 | Setting | Default | |
 |---|---|---|
@@ -132,7 +140,7 @@ or `[keys]`.
 | `path_style` | `"auto"` | auto, true or false; auto: on when an endpoint is set |
 | `bucket` | `""` | open here; needed where listing buckets is denied |
 | `prefix` | `""` | prefix to open inside the bucket |
-| `access` | `"read-only"` | read-only or read-write; read-write allows deleting |
+| `access` | `"read-only"` | read-only or read-write; read-write allows deleting and uploading edits |
 | `config_file` | `""` | instead of ~/.aws/config |
 | `credentials_file` | `""` | instead of ~/.aws/credentials |
 | `accelerate` | `false` | S3 Transfer Acceleration |
@@ -145,6 +153,8 @@ or `[keys]`.
 | `max_attempts` | `3` | including the first |
 | `download_dir` | `""` | prefilled in the download prompt; empty: working directory |
 | `download_concurrency` | `4` | objects downloaded at once |
+| `editor` | `""` | command that opens a file; empty: VISUAL, then EDITOR, then vi |
+| `edit_ask_bytes` | `10485760` | objects larger than this ask before they are downloaded for the editor |
 | `preview_bytes` | `262144` | read from the start of an object for its preview |
 | `list_limit` | `10000` | entries loaded up front; scrolling to the end loads more |
 | `find_limit` | `100000` | rows F keeps; the search stops there and says so |
@@ -163,5 +173,5 @@ longer holds.
 
 ## Not supported
 
-Uploading, deleting buckets or object versions, SSE-C keys, and skipping TLS verification
+Uploading new files, deleting buckets or object versions, SSE-C keys, and skipping TLS verification
 (use `ca_bundle`).

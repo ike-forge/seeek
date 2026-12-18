@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use seeek::app::{App, Boot, Cut, Effect, Msg, Overlay, Scan, start};
+use seeek::app::{App, Boot, Cut, Effect, Msg, Overlay, Scan, Stage, start};
 use seeek::config::{Config, Connection, Sources};
 use seeek::keys::Key;
 use seeek::location::Location;
@@ -335,8 +335,13 @@ impl Session {
         session
     }
 
+    /// Runs the editor where the terminal would.
     fn apply(&mut self, fx: Vec<Effect>) {
         fx.into_iter().for_each(|e| self.runtime.run(e));
+        while let Some((job, editor)) = self.runtime.take_editor() {
+            let fx = self.app.update(self.runtime.edit(job, &editor));
+            fx.into_iter().for_each(|e| self.runtime.run(e));
+        }
     }
 
     fn keys(&mut self, keys: &str) {
@@ -439,4 +444,124 @@ async fn a_confirmed_prefix_is_deleted_and_its_neighbour_kept() {
     let left = store().list(&Location::parse("docs/trash/"), None).await.unwrap();
     assert!(left.entries.is_empty());
     client.delete_object().bucket("docs").key("trashy.txt").send().await.unwrap();
+}
+
+/// An object of its own, with settings an upload must keep.
+async fn scratch(client: &aws_sdk_s3::Client, key: &str) {
+    client
+        .put_object()
+        .bucket("docs")
+        .key(key)
+        .body(aws_sdk_s3::primitives::ByteStream::from_static(b"before\n"))
+        .content_type("text/plain")
+        .metadata("owner", "fixture")
+        .tagging("team=data&note=a%20b")
+        .send()
+        .await
+        .unwrap();
+}
+
+async fn body(client: &aws_sdk_s3::Client, key: &str) -> String {
+    let out = client.get_object().bucket("docs").key(key).send().await.unwrap();
+    String::from_utf8(out.body.collect().await.unwrap().to_vec()).unwrap()
+}
+
+/// Opens `key`, below `docs/<dir>/`, in `editor`.
+async fn open(dir: &str, key: &str, extra: &[(&str, &str)], cwd: &std::path::Path) -> Session {
+    let mut s = Session::with(extra, &format!("docs/{dir}/"), cwd);
+    s.until(|a| a.entry().is_some_and(|e| e.name == key)).await;
+    s.until(|a| a.pager.rows.first().is_some_and(|r| r.spans[0].text == "before")).await;
+    s.keys("e");
+    s
+}
+
+fn stage(a: &App) -> Option<&Stage> {
+    match &a.overlay {
+        Some(Overlay::Edit(e)) => Some(&e.stage),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn an_edit_is_uploaded_with_the_objects_settings() {
+    let client = writer();
+    scratch(&client, "edit-up/note.txt").await;
+    let dir = tempfile::tempdir().unwrap();
+    let extra = [("access", "read-write"), ("editor", "printf 'after\\n' >")];
+    let mut s = open("edit-up", "note.txt", &extra, dir.path()).await;
+    s.until(|a| matches!(stage(a), Some(Stage::Changed { .. }))).await;
+    s.keys("y");
+    s.until(|a| a.overlay.is_none()).await;
+    assert_eq!(s.app.toast.as_ref().unwrap().text, "uploaded note.txt (6B)");
+    assert_eq!(body(&client, "edit-up/note.txt").await, "after\n");
+    let head = client.head_object().bucket("docs").key("edit-up/note.txt").send().await.unwrap();
+    assert_eq!(head.content_type(), Some("text/plain"));
+    assert_eq!(head.metadata().unwrap().get("owner").map(String::as_str), Some("fixture"));
+    let tags = client.get_object_tagging().bucket("docs").key("edit-up/note.txt").send().await.unwrap();
+    let mut tags: Vec<_> = tags.tag_set().iter().map(|t| format!("{}={}", t.key(), t.value())).collect();
+    tags.sort();
+    assert_eq!(tags, ["note=a b", "team=data"]);
+    client.delete_object().bucket("docs").key("edit-up/note.txt").send().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unchanged_edit_uploads_nothing() {
+    let client = writer();
+    scratch(&client, "edit-same/note.txt").await;
+    let dir = tempfile::tempdir().unwrap();
+    let extra = [("access", "read-write"), ("editor", "true")];
+    let mut s = open("edit-same", "note.txt", &extra, dir.path()).await;
+    s.until(|a| a.overlay.is_none()).await;
+    assert_eq!(s.app.toast.as_ref().unwrap().text, "note.txt closed unchanged");
+    client.delete_object().bucket("docs").key("edit-same/note.txt").send().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_read_only_connection_gives_a_read_only_file_and_keeps_a_forced_change() {
+    let client = writer();
+    scratch(&client, "edit-ro/note.txt").await;
+    let dir = tempfile::tempdir().unwrap();
+    let refused = [("editor", "printf 'after\\n' 2>/dev/null >")];
+    let mut s = open("edit-ro", "note.txt", &refused, dir.path()).await;
+    s.until(|a| a.overlay.is_none()).await;
+    assert!(s.app.toast.as_ref().unwrap().text.contains("exited with status"));
+
+    let forced = [("editor", "f() { chmod u+w \"$1\" && printf 'after\\n' > \"$1\"; }; f")];
+    let mut s = open("edit-ro", "note.txt", &forced, dir.path()).await;
+    s.until(|a| matches!(stage(a), Some(Stage::Changed { .. }))).await;
+    let Some(Stage::Changed { path, .. }) = stage(&s.app).cloned() else { panic!() };
+    s.keys("y\n");
+    assert!(s.app.overlay.is_none());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    assert_eq!(body(&client, "edit-ro/note.txt").await, "before\n");
+    client.delete_object().bucket("docs").key("edit-ro/note.txt").send().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_object_changed_meanwhile_is_not_overwritten() {
+    let client = writer();
+    scratch(&client, "edit-race/note.txt").await;
+    let dir = tempfile::tempdir().unwrap();
+    let extra = [("access", "read-write"), ("editor", "printf 'mine\\n' >")];
+    let mut s = open("edit-race", "note.txt", &extra, dir.path()).await;
+    s.until(|a| matches!(stage(a), Some(Stage::Changed { .. }))).await;
+    let Some(Stage::Changed { path, .. }) = stage(&s.app).cloned() else { panic!() };
+    let theirs = aws_sdk_s3::primitives::ByteStream::from_static(b"theirs\n");
+    client.put_object().bucket("docs").key("edit-race/note.txt").body(theirs).send().await.unwrap();
+    s.keys("y");
+    s.until(|a| a.overlay.is_none()).await;
+    let toast = &s.app.toast.as_ref().unwrap().text;
+    assert!(toast.contains("changed since it was opened"), "{toast}");
+    assert_eq!(body(&client, "edit-race/note.txt").await, "theirs\n");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine\n");
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    client.delete_object().bucket("docs").key("edit-race/note.txt").send().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_read_only_store_refuses_to_upload() {
+    let e =
+        store().upload("docs", "readme.md", std::path::Path::new("/nonexistent"), "\"x\"").await.unwrap_err();
+    assert!(e.message.contains("read-only"), "{}", e.message);
 }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use seeek::app::{App, Boot, Effect, Focus, Mouse, Msg, Overlay, Scan, Tone, start};
+use seeek::app::{App, Boot, Edited, Effect, Focus, Mouse, Msg, Opened, Overlay, Scan, Stage, Tone, start};
 use seeek::config::{Config, Sources};
 use seeek::keys::{Action, Key, SPECS};
 use seeek::location::Location;
@@ -1043,4 +1043,98 @@ fn a_bookmark_has_its_own_icon() {
     keys(&mut a, "m");
     let row = frame(&a).lines().find(|l| l.contains("dir/")).unwrap().to_owned();
     assert!(row.contains("* dir/"), "{row}");
+}
+
+fn stage(a: &App) -> Option<&Stage> {
+    match &a.overlay {
+        Some(Overlay::Edit(e)) => Some(&e.stage),
+        _ => None,
+    }
+}
+
+/// Opens the row below the first and answers up to the editor's exit.
+fn edited(a: &mut App, changed: bool) -> u64 {
+    let fx = keys(a, "je");
+    let [Effect::Fetch { job, ref key, ref name, .. }] = fx[..] else { panic!("{fx:?}") };
+    assert_eq!((key.as_str(), name.as_str()), ("a.md", "a.md"));
+    let opened = Opened { path: "/tmp/seeek-x/a.md".into(), etag: "\"e\"".into() };
+    let fx = a.update(Msg::Fetched { job, result: Ok(opened) });
+    assert!(matches!(fx[..], [Effect::Edit { .. }]), "{fx:?}");
+    let result = Ok(Edited { changed, bytes: 3, failed: None });
+    let fx = a.update(Msg::Edited { job, result });
+    if !changed {
+        assert!(matches!(fx[..], [Effect::Release { keep: false, .. }]), "{fx:?}");
+    }
+    job
+}
+
+#[test]
+fn an_object_opens_in_the_editor_and_an_unchanged_one_closes_quietly() {
+    let mut a = app();
+    edited(&mut a, false);
+    assert!(a.overlay.is_none());
+    assert_eq!(a.toast.as_ref().unwrap().text, "a.md closed unchanged");
+}
+
+#[test]
+fn a_large_object_asks_first_and_the_download_can_be_cancelled() {
+    let mut a = sized(&[("edit_ask_bytes", "20")], (120, 30), Depth::True);
+    assert!(keys(&mut a, "je").is_empty());
+    assert_eq!(stage(&a), Some(&Stage::Ask));
+    assert!(frame(&a).contains("y downloads 30B to open it"), "{}", frame(&a));
+    keys(&mut a, "n");
+    assert!(a.overlay.is_none());
+    assert!(matches!(keys(&mut a, "ey")[..], [Effect::Fetch { .. }]));
+    let Some(Overlay::Edit(e)) = &a.overlay else { panic!() };
+    a.update(Msg::Progress { job: e.job, bytes: 15 });
+    assert!(frame(&a).contains("downloading 15B of 30B 50%"), "{}", frame(&a));
+    assert!(matches!(keys(&mut a, "\u{1b}")[..], [Effect::Release { keep: false, .. }]));
+    assert!(a.overlay.is_none());
+}
+
+#[test]
+fn a_change_on_a_read_only_connection_is_kept_locally() {
+    let mut a = app();
+    edited(&mut a, true);
+    assert!(matches!(stage(&a), Some(Stage::Changed { .. })));
+    assert!(frame(&a).contains("the connection is read-only: nothing uploaded"), "{}", frame(&a));
+    assert!(keys(&mut a, "y").is_empty());
+    assert!(matches!(keys(&mut a, "\n")[..], [Effect::Release { keep: true, .. }]));
+    assert!(a.toast.as_ref().unwrap().text.contains("/tmp/seeek-x/a.md"));
+}
+
+#[test]
+fn a_change_is_uploaded_on_y_where_the_connection_allows() {
+    let mut a = sized(&[("access", "read-write")], (120, 30), Depth::True);
+    let job = edited(&mut a, true);
+    assert!(frame(&a).contains("y uploads your version (3B) over it"), "{}", frame(&a));
+    let fx = keys(&mut a, "y");
+    let [Effect::Upload { ref key, ref etag, .. }] = fx[..] else { panic!("{fx:?}") };
+    assert_eq!((key.as_str(), etag.as_str()), ("a.md", "\"e\""));
+    assert!(matches!(stage(&a), Some(Stage::Uploading { .. })));
+    let fx = a.update(Msg::Uploaded { job, result: Ok(()) });
+    assert!(matches!(fx.first(), Some(Effect::Release { keep: false, .. })), "{fx:?}");
+    assert_eq!(a.toast.as_ref().unwrap().text, "uploaded a.md (3B)");
+}
+
+#[test]
+fn the_editor_opens_one_text_object() {
+    let mut a = app();
+    keys(&mut a, "e");
+    assert_eq!(a.toast.as_ref().unwrap().text, "only objects open in the editor");
+    keys(&mut a, "j jke");
+    assert!(a.overlay.is_none());
+    assert_eq!(a.toast.as_ref().unwrap().text, "the editor opens one object: esc clears the selection");
+}
+
+#[test]
+fn in_the_preview_e_moves_and_ctrl_e_edits() {
+    let mut a = app();
+    keys(&mut a, "j\n");
+    assert!(keys(&mut a, "e").is_empty() && a.overlay.is_none());
+    let fx = a.update(Msg::Key(Key::Ctrl('e')));
+    assert!(matches!(fx[..], [Effect::Fetch { .. }]), "{fx:?}");
+    keys(&mut a, "\u{1b}");
+    keys(&mut a, "w");
+    assert!(a.overlay.is_none(), "w moves by word in the preview");
 }

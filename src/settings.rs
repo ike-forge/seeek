@@ -108,7 +108,7 @@ pub const SETTINGS: &[Setting] = &[
         Choice(&["read-only", "read-write"]),
         "read-only",
         Connection,
-        "read-only or read-write; read-write allows deleting",
+        "read-only or read-write; read-write allows deleting and uploading edits",
     )
     .user_only(),
     set("config_file", Text, "", Connection, "instead of ~/.aws/config").user_only(),
@@ -124,6 +124,15 @@ pub const SETTINGS: &[Setting] = &[
     set("download_dir", Text, "", App, "prefilled in the download prompt; empty: working directory")
         .user_only(),
     set("download_concurrency", int(1, 64), "4", App, "objects downloaded at once"),
+    set("editor", Text, "", App, "command that opens a file; empty: VISUAL, then EDITOR, then vi")
+        .user_only(),
+    set(
+        "edit_ask_bytes",
+        int(0, 1_099_511_627_776),
+        "10485760",
+        App,
+        "objects larger than this ask before they are downloaded for the editor",
+    ),
     set(
         "preview_bytes",
         int(1024, 16_777_216),
